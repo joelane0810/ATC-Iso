@@ -50,8 +50,10 @@ export function createStore(root, options) {
     if (!hasSnapshotColumn()) transaction(() => {
       if (!hasSnapshotColumn()) run('ALTER TABLE creatives ADD COLUMN snapshot_attempted_at TEXT');
     });
-    if (!all('PRAGMA table_info(creatives)').some(column => column.name === 'domain_snapshot_ocr_at')) transaction(() => {
-      run('ALTER TABLE creatives ADD COLUMN domain_snapshot_ocr_at TEXT');
+    // Kiểm lại bên trong giao dịch: máy chủ và tiến trình quét có thể mở kho cùng lúc.
+    const hasSnapshotOcrColumn = () => all('PRAGMA table_info(creatives)').some(column => column.name === 'domain_snapshot_ocr_at');
+    if (!hasSnapshotOcrColumn()) transaction(() => {
+      if (!hasSnapshotOcrColumn()) run('ALTER TABLE creatives ADD COLUMN domain_snapshot_ocr_at TEXT');
     });
     // Đếm nhanh: số ads Search đang chạy lấy từ 1 trang kết quả, không đi vào chi tiết.
     run(`CREATE TABLE IF NOT EXISTS quick_counts (
