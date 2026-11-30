@@ -8,6 +8,8 @@ import { createStore } from '../src/store.js';
 import { createAccess, readAccessConfig } from '../src/access/index.js';
 import { createSnapshotBackfill } from '../src/preview-snapshot.js';
 import { readProgress } from '../src/scan-progress.js';
+import { backupDue, readBackupStatus, runBackup } from '../src/backup.js';
+import { readFileSync } from 'node:fs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const scanScript = fileURLToPath(new URL('./scan.js', import.meta.url));
@@ -56,6 +58,7 @@ const server = await startServer({
   accessStatus: () => access.status(),
   readScanProgress: () => readProgress(root),
   imagingStatus: () => ({ ...backfillSnapshots.progress, queue: store.snapshotQueue(20) }),
+  backupStatus: () => readBackupStatus(root),
 });
 access.start({ root, port: server.address().port, log: message => console.error(message) });
 console.log(`Mở http://127.0.0.1:${server.address().port} · máy khác qua ${access.name}: ${access.urls(server.address().port).join(' ')}`);
@@ -67,6 +70,25 @@ const backfillSnapshots = createSnapshotBackfill({ store });
 const runSnapshots = () => void backfillSnapshots().catch(error => console.error(`Chụp bù ảnh: ${error.message}`));
 setImmediate(runSnapshots);
 setInterval(runSnapshots, 30 * 60_000).unref();
+// Sao lưu mã hoá lên Google Drive: mỗi ngày một bản, sau 03:00 (sau lượt quét 02:00), khi không quét.
+let backingUp = false;
+const runDailyBackup = async () => {
+  if (backingUp) return;
+  const hour = Number(new Date().toLocaleString('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', hour12: false }));
+  if (hour < 3 || await isScanning() || !backupDue(await readBackupStatus(root))) return;
+  backingUp = true;
+  try {
+    let configuredDir = null;
+    try { configuredDir = JSON.parse(readFileSync(join(root, 'config.json'), 'utf8'))?.backup?.dir ?? null; } catch {}
+    const result = await runBackup({ root, configuredDir });
+    console.error(result.ok ? `Đã sao lưu ${result.file} (${Math.round(result.bytes / 1048576)} MB) vào Google Drive`
+      : `Sao lưu lỗi: ${result.error}`);
+  } finally {
+    backingUp = false;
+  }
+};
+setTimeout(() => void runDailyBackup().catch(error => console.error(`Sao lưu: ${error.message}`)), 60_000).unref();
+setInterval(() => void runDailyBackup().catch(error => console.error(`Sao lưu: ${error.message}`)), 30 * 60_000).unref();
 
 // Lượt quét theo lịch có thể chạy bên ngoài máy chủ.
 const lastScanKey = () => JSON.stringify(store.getScanLog().at(-1));

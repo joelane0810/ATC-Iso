@@ -89,7 +89,7 @@ async function serveFile(res, dir, name, headers = {}) {
 }
 
 export async function startServer({
-  store, port = 4317, host = '127.0.0.1', triggerScan, isScanning, waitForAcquisition = false, lanUrls = () => [], access = null, accessStatus = () => null, readScanProgress = () => null, imagingStatus = () => null,
+  store, port = 4317, host = '127.0.0.1', triggerScan, isScanning, waitForAcquisition = false, lanUrls = () => [], access = null, accessStatus = () => null, readScanProgress = () => null, imagingStatus = () => null, backupStatus = async () => null,
 }) {
   const hasCreativeForProfile = store.hasCreativeForProfile?.bind(store);
   const webStore = store.forWeb?.();
@@ -126,12 +126,15 @@ export async function startServer({
           : progress.finishedAt && Date.now() - Date.parse(progress.finishedAt) < 120_000);
         let images = null;
         try { images = imagingStatus(); } catch {}
+        let backup = null;
+        try { backup = await backupStatus(); } catch {}
         let owners = {};
         try {
           owners = active ? await store.watchOwners?.([scanningWatchId, ...(fresh ? progress.order ?? [] : [])]) ?? {} : {};
         } catch {}
         return json(res, 200, { scanning: active, scanningWatchId, last, lanUrls: lanUrls(),
-          ...(Object.keys(owners).length ? { owners } : {}), ...(images ? { images } : {}),
+          ...(Object.keys(owners).length ? { owners } : {}),
+          ...(backup ? { backup } : {}), ...(images ? { images } : {}),
           ...(fresh ? { progress } : {}), ...(accessStatus() ? { gateway: accessStatus() } : {}) });
       }
       if (method === 'GET' && path === '/api/suggest') {
