@@ -183,4 +183,7 @@ test('normalizeOcrDomain fixes OCR slips using known domains and rejects fake en
   assert.equal(normalizeOcrDomain('viofo.com', ['abacus.ai']), 'viofo.com');
   assert.equal(normalizeOcrDomain('cnn.vn', []), 'cnn.vn');
   assert.equal(normalizeOcrDomain(null, []), null);
+  assert.equal(normalizeOcrDomain('jenni.ail', []), 'jenni.ai');
+  assert.equal(normalizeOcrDomain('aingateway.or', []), 'aingateway.org');
+  assert.equal(normalizeOcrDomain('jp.qidi3d.com', ['eu.qidi3d.com']), 'jp.qidi3d.com');
 });

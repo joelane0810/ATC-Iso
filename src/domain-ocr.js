@@ -68,7 +68,10 @@ export function normalizeOcrDomain(domain, known = []) {
   if (known.includes(value)) return value;
   let best = null;
   let bestDistance = Infinity;
+  const site = (host) => host.split('.').slice(-2).join('.');
   for (const candidate of known) {
+    // Khác tên miền con của cùng một trang (jp.x.com / eu.x.com) là hai trang thật, không gộp.
+    if (site(candidate) === site(value)) continue;
     const distance = editDistance(value, candidate);
     const allowed = Math.min(2, Math.floor(candidate.length / 6));
     if (distance <= allowed && distance < bestDistance) {
@@ -77,7 +80,14 @@ export function normalizeOcrDomain(domain, known = []) {
     }
   }
   if (best) return best;
-  return hasValidTld(value) ? value : null;
+  if (hasValidTld(value)) return value;
+  // Đuôi đọc thiếu/thừa một chữ: "jenni.ail" → "jenni.ai", "site.or" → "site.org".
+  const dot = value.lastIndexOf('.');
+  const tld = value.slice(dot + 1);
+  for (const guess of [tld.slice(0, -1), tld + 'g', tld + 'm', tld + 't']) {
+    if (guess.length >= 2 && hasValidTld('x.' + guess)) return value.slice(0, dot + 1) + guess;
+  }
+  return null;
 }
 
 // Quảng cáo ứng dụng không có tên miền: ảnh chụp ghi "Google Play" / "App Store" — gom về cửa hàng tương ứng.

@@ -353,11 +353,12 @@ export function createStore(root, options) {
     },
     // Tên miền đã đọc từ ảnh chụp, để soát lại bằng luật sửa lỗi mới.
     snapshotDomains() {
-      return all(`SELECT id AS creativeId, domain FROM creatives WHERE domain_source = 'snapshot'`).map(row => ({ ...row }));
+      return all(`SELECT id AS creativeId, domain FROM creatives WHERE domain_source IN ('snapshot', 'ocr')
+        AND coalesce(trim(domain), '') != ''`).map(row => ({ ...row }));
     },
     replaceSnapshotDomain(creativeId, domain) {
       if (domain) run('INSERT OR IGNORE INTO domains VALUES (?)', domain);
-      return Boolean(run(`UPDATE creatives SET domain = ? WHERE id = ? AND domain_source = 'snapshot'`,
+      return Boolean(run(`UPDATE creatives SET domain = ? WHERE id = ? AND domain_source IN ('snapshot', 'ocr')`,
         domain, creativeId).changes);
     },
     // Mẫu chữ còn chưa rõ tên miền mà ảnh chụp cũ (độ nét thấp) đọc không ra: chụp lại ở độ nét cao rồi đọc lại.
