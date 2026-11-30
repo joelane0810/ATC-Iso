@@ -147,7 +147,10 @@ export async function scanOnce({
       try { showWindow = JSON.parse(readFileSync(join(root, 'config.json'), 'utf8'))?.showBrowser === true; } catch {}
       // Trước khi quét: đếm tab ATC đang mở trên máy; cả máy tối đa 2 tab ATC cùng lúc.
       const maxTabs = await tabBudget();
-      client = await open({ profileDir: join(root, 'chrome-profile'), headless: !showWindow, debugDir: creativeIds ? undefined : join(root, 'logs'), maxTabs });
+      // Quét quốc gia nhiều mẫu (cả dự án): giãn 25–40 giây giữa các trang để Google không chặn
+      // (đêm 30/11, giãn 8–12 giây thì bị chặn sau 13 mẫu).
+      const bulkRegions = creativeIds?.length > 1 ? { minDelayMs: 25_000, jitterMs: 15_000 } : {};
+      client = await open({ profileDir: join(root, 'chrome-profile'), headless: !showWindow, debugDir: creativeIds ? undefined : join(root, 'logs'), maxTabs, ...bulkRegions });
     } catch (error) {
       log(error);
       entry = {

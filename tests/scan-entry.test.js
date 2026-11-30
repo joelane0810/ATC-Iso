@@ -103,9 +103,10 @@ test('--regions looks up only the requested creatives, saves dates and stops whe
   const regions = [{ regionId: 2704, firstShown: '2026-11-20', lastShown: '2026-11-22' }];
   const options = {
     root, store, tabBudget: async () => 1, log: () => {},
-    async open({ maxTabs, debugDir }) {
+    async open({ maxTabs, debugDir, minDelayMs }) {
       opened++;
       assert.equal(maxTabs, 1);
+      assert.equal(minDelayMs, 25_000, 'nhiều mẫu thì giãn chậm');
       assert.equal(debugDir, undefined);
       assert.equal(await isScanLocked(join(root, 'data', '.scan.lock')), true);
       return {

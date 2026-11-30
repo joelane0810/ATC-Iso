@@ -956,7 +956,7 @@ function renderAds() {
     if (regionsWatch) {
       regionsWatch.hidden = watch.type !== 'domain';
       regionsWatch.title = 'Lấy quốc gia hiển thị cho tất cả ads của ' + watch.label
-        + ' ở mọi nhà quảng cáo (bỏ qua mẫu đã lấy trong 24 giờ qua)';
+        + ' ở mọi nhà quảng cáo (bỏ qua mẫu đã lấy trong 24 giờ qua). Mỗi mẫu cách nhau 25–40 giây để tránh bị Google chặn.';
       regionsWatch.onclick = () => runRegionsLookup(regionsWatch, '/watches/' + encodeURIComponent(watch.id) + '/regions', {});
     }
     byId('group-view').hidden = mode !== 'groups';
