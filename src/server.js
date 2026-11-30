@@ -89,7 +89,7 @@ async function serveFile(res, dir, name, headers = {}) {
 }
 
 export async function startServer({
-  store, port = 4317, host = '127.0.0.1', triggerScan, isScanning, waitForAcquisition = false, lanUrls = () => [], access = null, accessStatus = () => null, readScanProgress = () => null, imagingStatus = () => null, backupStatus = async () => null,
+  store, port = 4317, host = '127.0.0.1', triggerScan, isScanning, waitForAcquisition = false, lanUrls = () => [], access = null, accessStatus = () => null, readScanProgress = () => null, imagingStatus = () => null, backupStatus = async () => null, runBackupNow = null,
 }) {
   const hasCreativeForProfile = store.hasCreativeForProfile?.bind(store);
   const webStore = store.forWeb?.();
@@ -116,6 +116,7 @@ export async function startServer({
         }
       }
       if (method === 'GET' && path === '/api/memory') return json(res, 200, await measureMemory());
+      if (method === 'POST' && path === '/api/backup' && runBackupNow) return json(res, 200, await runBackupNow());
       if (method === 'GET' && path === '/api/status') {
         const active = await scanning();
         const last = await store.getLastScan();

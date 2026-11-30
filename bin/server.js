@@ -59,6 +59,7 @@ const server = await startServer({
   readScanProgress: () => readProgress(root),
   imagingStatus: () => ({ ...backfillSnapshots.progress, queue: store.snapshotQueue(20) }),
   backupStatus: () => readBackupStatus(root),
+  runBackupNow: () => runDailyBackup({ force: true }),
 });
 access.start({ root, port: server.address().port, log: message => console.error(message) });
 console.log(`Mở http://127.0.0.1:${server.address().port} · máy khác qua ${access.name}: ${access.urls(server.address().port).join(' ')}`);
@@ -72,17 +73,18 @@ setImmediate(runSnapshots);
 setInterval(runSnapshots, 30 * 60_000).unref();
 // Sao lưu mã hoá lên Google Drive: mỗi ngày một bản, sau 03:00 (sau lượt quét 02:00), khi không quét.
 let backingUp = false;
-const runDailyBackup = async () => {
-  if (backingUp) return;
+const runDailyBackup = async ({ force = false } = {}) => {
+  if (backingUp) return { ok: false, error: 'Đang sao lưu' };
   const hour = Number(new Date().toLocaleString('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', hour12: false }));
-  if (hour < 3 || await isScanning() || !backupDue(await readBackupStatus(root))) return;
+  if (!force && (hour < 3 || await isScanning() || !backupDue(await readBackupStatus(root)))) return null;
   backingUp = true;
   try {
     let configuredDir = null;
     try { configuredDir = JSON.parse(readFileSync(join(root, 'config.json'), 'utf8'))?.backup?.dir ?? null; } catch {}
     const result = await runBackup({ root, configuredDir });
-    console.error(result.ok ? `Đã sao lưu ${result.file} (${Math.round(result.bytes / 1048576)} MB) vào Google Drive`
+    (result.ok ? console.log : console.error)(result.ok ? `Đã sao lưu ${result.file} (${Math.round(result.bytes / 1048576)} MB) vào Google Drive`
       : `Sao lưu lỗi: ${result.error}`);
+    return result;
   } finally {
     backingUp = false;
   }
