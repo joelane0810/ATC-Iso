@@ -81,7 +81,7 @@ export function backupDue(status, now = new Date()) {
 
 export async function runBackup({
   root, now = () => new Date(), keep = 14, configuredDir = null, home = homedir(),
-  exec = execFileAsync, openDatabase = async (path) => new (await import('node:sqlite')).DatabaseSync(path),
+  exec = execFileAsync, platform = process.platform, openDatabase = async (path) => new (await import('node:sqlite')).DatabaseSync(path),
 }) {
   const at = now();
   const status = { at: at.toISOString(), ok: false };
@@ -104,6 +104,8 @@ export async function runBackup({
     await writeFile(target, await readFile(temporary));
     const files = (await readdir(dir)).filter(file => PATTERN.test(file)).sort();
     for (const old of files.slice(0, Math.max(0, files.length - keep))) await rm(join(dir, old), { force: true });
+    // Đảm bảo ứng dụng Google Drive đang chạy để tải tệp lên (mở ngầm, không hiện cửa sổ).
+    if (platform === 'darwin') await exec('open', ['-gja', 'Google Drive']).catch(() => {});
     Object.assign(status, { ok: true, file: name, dir, bytes: (await stat(target)).size, kept: Math.min(files.length, keep) });
   } catch (error) {
     status.error = error.message;
