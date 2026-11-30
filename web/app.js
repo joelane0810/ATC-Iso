@@ -951,6 +951,14 @@ function renderAds() {
   byId('watch-view').hidden = !watch;
   if (watch) {
     byId('scan-watch').onclick = () => startScan(watch.id);
+    // Dự án: quét quốc gia cho mọi ads của dự án, ở mọi nhà quảng cáo đang chạy nó.
+    const regionsWatch = byId('regions-watch');
+    if (regionsWatch) {
+      regionsWatch.hidden = watch.type !== 'domain';
+      regionsWatch.title = 'Lấy quốc gia hiển thị cho tất cả ads của ' + watch.label
+        + ' ở mọi nhà quảng cáo (bỏ qua mẫu đã lấy trong 24 giờ qua)';
+      regionsWatch.onclick = () => runRegionsLookup(regionsWatch, '/watches/' + encodeURIComponent(watch.id) + '/regions', {});
+    }
     byId('group-view').hidden = mode !== 'groups';
     byId('grid-view').hidden = mode !== 'grid';
     for (const view of ['groups', 'grid']) {
@@ -1393,17 +1401,23 @@ function groupRow(watch, group) {
 
 // Lấy quốc gia cho mọi mẫu của nhóm (vd. cả dự án trong một nhà quảng cáo).
 function groupRegionsButton(watch, group) {
-  const label = 'Quét quốc gia';
-  const control = element('button', label);
+  const control = element('button', 'Quét quốc gia');
   control.type = 'button';
   control.className = 'group-regions';
   control.title = 'Lấy quốc gia hiển thị cho tất cả ads của ' + group.name + ' (bỏ qua mẫu đã lấy trong 24 giờ qua)';
-  control.onclick = () => run(async () => {
+  control.onclick = () => runRegionsLookup(control, '/watches/' + encodeURIComponent(watch.watchId) + '/group-regions', { key: group.key });
+  return control;
+}
+
+// Gửi yêu cầu lấy quốc gia cho nhiều mẫu, hiện tiến độ ngay trên nút, xong thì tải lại dữ liệu.
+function runRegionsLookup(control, path, body) {
+  const label = control.textContent;
+  return run(async () => {
     const pid = profile.value;
     control.disabled = true;
     control.textContent = 'Đang quét…';
     try {
-      await api(profilePath(pid) + '/watches/' + encodeURIComponent(watch.watchId) + '/group-regions', 'POST', { key: group.key });
+      await api(profilePath(pid) + path, 'POST', body);
       control.classList.add('is-loading');
       let status;
       do {
@@ -1424,7 +1438,6 @@ function groupRegionsButton(watch, group) {
       control.style.removeProperty('--progress');
     }
   });
-  return control;
 }
 
 function closeGroup() {

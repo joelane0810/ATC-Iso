@@ -811,6 +811,7 @@ test('groupCreativeIds lists a project inside an advertiser and skips ads checke
   store.mergeAds(advertiser, [ad('CR1', 'shop.example'), ad('CR2', 'shop.example'), ad('CR3', 'other.example')], now);
   const key = store.getSummary(id, { now }).watches[0].groups.find(g => g.name.includes('shop')).key;
   assert.deepEqual(store.groupCreativeIds(id, advertiser.id, key, { now }).sort(), ['CR1', 'CR2']);
+  assert.deepEqual(store.groupCreativeIds(id, advertiser.id, null, { now }).sort(), ['CR1', 'CR2', 'CR3']);
   store.setCreativeRegions('CR1', [{ regionId: 2840, lastShown: '2026-11-24T00:00:00.000Z' }], now);
   assert.deepEqual(store.groupCreativeIds(id, advertiser.id, key, { now }), ['CR2']);
   const group = store.getSummary(id, { now }).watches[0].groups.find(g => g.key === key);

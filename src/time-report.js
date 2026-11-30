@@ -141,9 +141,9 @@ export function createTimeReport({ all, scanHistory }) {
       const since = new Date(+new Date(now) - DAY).toISOString();
       return all(`WITH members AS (${members})
         SELECT m.creativeId FROM members m JOIN creatives c ON c.id = m.creativeId
-        WHERE m.watchId = ? AND m.key = ? AND c.advertiser_id IS NOT NULL
+        WHERE m.watchId = ? AND (? IS NULL OR m.key = ?) AND c.advertiser_id IS NOT NULL
           AND (c.regions_checked_at IS NULL OR c.regions_checked_at < ?)
-        GROUP BY m.creativeId ORDER BY max(m.lastDay) DESC, m.creativeId LIMIT ?`, pid, watchId, key, since, limit)
+        GROUP BY m.creativeId ORDER BY max(m.lastDay) DESC, m.creativeId LIMIT ?`, pid, watchId, key, key, since, limit)
         .map(row => row.creativeId);
     },
     getSummary(pid, { window = 'day', from, to, now = new Date() } = {}) {

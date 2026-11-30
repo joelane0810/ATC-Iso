@@ -138,7 +138,7 @@ export async function startServer({
         return json(res, 200, await store.suggest(params.get('q') ?? ''));
       }
       const regionsRoute = path.match(/^\/api\/profiles\/([\w-]+)\/creatives\/([^/]*)\/regions$/);
-      const groupRegionsRoute = path.match(/^\/api\/profiles\/([\w-]+)\/watches\/([a-z0-9-]+)\/group-regions$/i);
+      const groupRegionsRoute = path.match(/^\/api\/profiles\/([\w-]+)\/watches\/([a-z0-9-]+)\/(group-regions|regions)$/i);
       if (method === 'POST' && (path === '/api/scan' || regionsRoute || groupRegionsRoute)) {
         let watchId = null;
         let creativeIds;
@@ -151,12 +151,13 @@ export async function startServer({
           automatic = (await readBody(req, true)).automatic === true;
         } else if (groupRegionsRoute) {
           // Lấy quốc gia cho mọi mẫu của một nhóm (vd. một dự án trong nhà quảng cáo).
-          const [, pid, wid] = groupRegionsRoute;
-          const { key } = await readBody(req);
-          if (typeof key !== 'string' || !key) return json(res, 409, { error: 'Nhóm không hợp lệ.' });
-          creativeIds = await store.groupCreativeIds(pid, wid, key);
+          const [, pid, wid, kind] = groupRegionsRoute;
+          const { key = null } = await readBody(req, true);
+          // "regions": cả dự án (mọi nhà quảng cáo); "group-regions": một nhóm trong mục.
+          if (kind === 'group-regions' && (typeof key !== 'string' || !key)) return json(res, 409, { error: 'Nhóm không hợp lệ.' });
+          creativeIds = await store.groupCreativeIds(pid, wid, kind === 'regions' ? null : key);
           if (!creativeIds.length) {
-            return json(res, 409, { error: 'Mọi mẫu của nhóm này đã có quốc gia trong 24 giờ qua.' });
+            return json(res, 409, { error: 'Mọi mẫu ở đây đã có quốc gia trong 24 giờ qua.' });
           }
         } else {
           const body = await readBody(req, true);
