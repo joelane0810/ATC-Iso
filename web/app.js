@@ -2781,6 +2781,25 @@ watchForm.onsubmit = (event) => {
   return run(() => addAndOpenWatch(input));
 };
 
+// Nút đổi sáng/tối: lưu lựa chọn trên máy này.
+const themeToggle = byId('theme-toggle');
+const themeRoot = globalThis.document?.documentElement;
+const paintThemeToggle = () => {
+  if (!themeToggle || !themeRoot?.dataset) return;
+  const dark = themeRoot.dataset.theme === 'dark';
+  themeToggle.textContent = dark ? '☀' : '☾';
+  themeToggle.title = dark ? 'Chuyển sang giao diện sáng' : 'Chuyển sang giao diện tối';
+};
+if (themeToggle && themeRoot?.dataset) {
+  paintThemeToggle();
+  themeToggle.onclick = () => {
+    const next = themeRoot.dataset.theme === 'dark' ? 'light' : 'dark';
+    themeRoot.dataset.theme = next;
+    try { localStorage.setItem('atc-theme', next); } catch {}
+    paintThemeToggle();
+  };
+}
+
 scan.onclick = () => startScan();
 if (quickCount) quickCount.onclick = () => startScan(null, { quick: true });
 
