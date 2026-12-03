@@ -42,30 +42,30 @@
   --logo-b: #00796b;
 }
 
-/* Theme tối (mức B · xám vừa): nền #303134, thẻ #3C4043. */
+/* Theme tối (mức B · xám vừa): nền phẳng #303134 như giao diện sáng (phân khối bằng đường viền), ô nổi #3C4043. */
 :root[data-theme="dark"] {
   color-scheme: dark;
   --page: #303134;
-  --white: #3c4043;
-  --surface: #35363a;
+  --white: #303134;
+  --surface: #36383b;
   --text: #e8eaed;
   --text-2: #e8eaed;
   --muted: #bdc1c6;
   --muted-2: #9aa0a6;
-  --line: #5f6368;
+  --line: #55585c;
   --accent: #8ab4f8;
   --accent-text: #aecbfa;
-  --selected: #394457;
+  --selected: #37404f;
   --selected-strong: #41506b;
   --surface-blue: #34393f;
-  --hover: #45484c;
+  --hover: #3c4043;
   --link: #8ab4f8;
   --track: #5f6368;
   --competitor: #ce93d8;
-  --competitor-bg: #4a3550;
+  --competitor-bg: #3b3342;
   --competitor-border: #7e57a0;
   --project: #80cbc4;
-  --project-bg: #2f4a47;
+  --project-bg: #2c3d3b;
   --project-border: #4f8a83;
   --new: #81c995;
   --new-bg: #2d4535;
@@ -76,7 +76,9 @@
   --stopped: #f28b82;
   --stopped-bg: #5c2b29;
   --stopped-text: #f28b82;
-  --steady-bg: #45484c;
+  --steady-bg: #3c4043;
+  --pill-bg: #45484c;
+  --pill-text: #e8eaed;
   --logo-a: #ce93d8;
   --logo-b: #80cbc4;
 }
@@ -237,7 +239,7 @@ main {
   color: var(--kind);
 }
 .watch-counts { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; font-size: 12px; }
-.count-pill { padding: 1px 7px; border-radius: 20px; background: var(--steady); color: var(--white); }
+.count-pill { padding: 1px 7px; border-radius: 20px; background: var(--pill-bg, var(--steady)); color: var(--pill-text, var(--white)); }
 .count-new { background: var(--new-bg); color: var(--new-text); }
 .remove-watch { font-size: 18px; line-height: 1; color: var(--muted); }
 
