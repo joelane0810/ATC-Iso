@@ -83,6 +83,10 @@
   --logo-b: #80cbc4;
 }
 :root[data-theme="dark"] img { filter: brightness(.92); }
+/* Nút đang chọn: nền xanh dịu + chữ xanh sáng thay vì khối xanh chói. */
+:root[data-theme="dark"] #home[aria-pressed="true"] { background: var(--selected-strong); color: var(--accent-text); }
+:root[data-theme="dark"] :is(.watch-item .sidebar-scan, .watch-item .remove-watch, .watch-item-menu) { border-color: transparent; }
+:root[data-theme="dark"] :is(.watch-item .sidebar-scan, .watch-item .remove-watch, .watch-item-menu):hover { background: var(--hover); }
 #theme-toggle {
   width: 36px; height: 36px; border: 1px solid var(--line); border-radius: 50%; background: var(--white);
   color: var(--text); font-size: 17px; line-height: 1; cursor: pointer; flex: none;
