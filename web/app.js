@@ -2602,14 +2602,26 @@ async function addWatch(input, kind, groupId, keepDetail = false) {
   if (!id || !input.trim()) return;
   const group = openGroup;
   const ad = selectedAd;
-  await api(profilePath(id) + '/watchlist', 'POST', { input: input.trim(), region: null, kind, groupId });
-  if (profile.value !== id) return;
+  const added = await api(profilePath(id) + '/watchlist', 'POST', { input: input.trim(), region: null, kind, groupId });
+  if (profile.value !== id) return added;
   const keep = keepDetail && ad && selectedAd === ad && group === openGroup;
   await loadProfileData({ refreshChart: false, reopenGroup: keep });
   if (keep && group && profile.value === id && openGroup?.watchId === group.watchId && openGroup?.key === group.key) {
     selectedAd = ad;
     showDetail(ad);
   }
+  return added;
+}
+
+// Thêm từ khung tìm kiếm rồi mở luôn mục đó ở trang giữa (không chỉ nằm ở thanh bên trái).
+async function addAndOpenWatch(input) {
+  const added = await addWatch(input);
+  if (watchInput.value === input) {
+    watchInput.value = '';
+    suggestionKind = undefined;
+    showWatchType();
+  }
+  if (added?.id && watches.some((watch) => watch.id === added.id)) await chooseWatch(added.id);
 }
 
 const watchTypeHint = byId('watch-type-hint');
@@ -2660,9 +2672,8 @@ function renderSuggestions(candidates) {
       count.className = 'suggestion-count';
       const choice = button('', () => {
         watchInput.value = candidate.value;
-        watchInput.focus();
-        showWatchType(candidate);
         clearSuggestions();
+        return run(() => addAndOpenWatch(candidate.value));
       });
       choice.append(element('strong', candidate.name || candidate.value), chip, count);
       section.append(choice);
@@ -2767,14 +2778,7 @@ watchForm.onsubmit = (event) => {
   event.preventDefault();
   const input = watchInput.value;
   clearSuggestions();
-  return run(async () => {
-    await addWatch(input);
-    if (watchInput.value === input) {
-      watchInput.value = '';
-      suggestionKind = undefined;
-      showWatchType();
-    }
-  });
+  return run(() => addAndOpenWatch(input));
 };
 
 scan.onclick = () => startScan();

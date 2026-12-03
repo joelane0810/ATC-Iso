@@ -250,7 +250,7 @@ test('watch page sorts groups, plots running and new ads, and preserves the filt
   assert.equal(requests.findLast(({ url }) => url.pathname.endsWith('/ads')).url.searchParams.get('q'), 'example');
 });
 
-test('suggestions debounce and fill the search, which submits without a kind', async () => {
+test('suggestions debounce; picking one adds it without a kind and opens it', async () => {
   const { get, rows, requests, advance, timers } = await boot();
   const form = get('watch-form');
   const input = form.elements.input;
@@ -261,10 +261,9 @@ test('suggestions debounce and fill the search, which submits without a kind', a
   assert.equal([...timers.values()].filter(({ delay }) => delay === 250).length, 1);
   await advance(250);
   assert.equal(requests.at(-1).url.searchParams.get('q'), 'Example');
-  get('suggestions').children[0].children[1].onclick();
-  assert.equal(get('watch-type-hint').textContent, 'Sẽ thêm vào Nhà quảng cáo: Example');
-  assert.equal(requests.filter(({ method }) => method === 'POST').length, 0);
-  await form.onsubmit({ preventDefault() {} });
+  await get('suggestions').children[0].children[1].onclick();
+  assert.equal(requests.filter(({ method }) => method === 'POST').length, 1);
+  assert.equal(input.value, '');
   const link = 'https://adstransparency.google.com/advertiser/AR1/creative/CR1?region=VN';
   input.value = link;
   input.oninput();
