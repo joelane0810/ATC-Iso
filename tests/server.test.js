@@ -455,6 +455,15 @@ test('versioned API: keys, request_id receipts, cooldown for plugin calls, scan 
   assert.equal(store.getReceipt('loomline-scan-0002'), null);
   // Hồ sơ không theo dõi mục: không đọc được số theo nước.
   assert.equal((await request(`/api/v1/profiles/khac/watches/${watch.id}/countries`, { headers: read })).status, 404);
+  // Kết quả đối thủ: chưa có → 404 NO_RESULT; có lượt thiếu → chỉ trả khi xin latest=any hoặc đúng scanId.
+  const compPath = `/api/v1/profiles/${profile.id}/watches/${watch.id}/competition`;
+  assert.equal((await (await request(compPath, { headers: read })).json()).code, 'NO_RESULT');
+  store.saveCompetitionResult({ scanId: accepted.scanId, watchId: watch.id, status: 'partial', readAt: new Date().toISOString(), fields: {} });
+  assert.equal((await request(compPath, { headers: read })).status, 404);
+  assert.equal((await request(`${compPath}?latest=any`, { headers: read })).status, 200);
+  assert.equal((await (await request(`${compPath}?scanId=${accepted.scanId}`, { headers: read })).json()).status, 'partial');
+  const badExclude = await request(compPath, { method: 'POST', headers: { ...write, 'x-request-id': 'loomline-comp-0001' }, body: '{"excludeAdvertiserIds":["x"]}' });
+  assert.equal((await badExclude.json()).code, 'BAD_EXCLUDE');
   // Lượt "running" mồ côi được chốt lỗi khi đọc sức khoẻ.
   const orphan = store.beginScan(new Date(Date.now() - 10 * 60_000).toISOString(), null, 'mo-coi-0001');
   const health = await (await request('/api/v1/health', { headers: read })).json();

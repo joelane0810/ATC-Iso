@@ -19,7 +19,8 @@ let afterScan = () => {};
 
 function triggerScan(acquired, watchId, creativeIds, { automatic = false, probe = false, quick = false, requestId = null, brandCount = null, scanId = null, manual = true } = {}) {
   return new Promise((resolve, reject) => {
-    const args = brandCount ? [`--brand-count=${brandCount.watchId}`, `--countries=${brandCount.countries.join(',')}`]
+    const args = brandCount ? [`--brand-count=${brandCount.watchId}`, `--countries=${brandCount.countries.join(',')}`,
+      ...(brandCount.profileId ? [`--profile=${brandCount.profileId}`] : []), ...(brandCount.exclude?.length ? [`--exclude=${brandCount.exclude.join(',')}`] : [])]
       : creativeIds ? [`--regions=${creativeIds.join(',')}`] : watchId ? [`--watch=${watchId}`] : [];
     if (!automatic && !probe && manual) args.push('--manual');
     if (probe) args.push('--probe');

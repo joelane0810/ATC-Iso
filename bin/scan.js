@@ -5,7 +5,7 @@ import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { BlockedError, isoToRegionId } from '../src/atc.js';
-import { runBrandCount } from '../src/brand-count.js';
+import { runCompetition } from '../src/competition.js';
 import { openChromeClient } from '../src/browser.js';
 import { ScanBusyError, withLock } from '../src/lock.js';
 import { REST_MS, scanResumeAt } from '../src/scan-rest.js';
@@ -207,8 +207,9 @@ export async function scanOnce({
         } else if (brandCount) {
           entry = { at: scannedAt.toISOString(), watched: 0, newAds: 0, scanId, status: 'ok', brandWatchId: brandWatch.id };
           try {
-            Object.assign(entry, await runBrandCount({
-              store, client, watch: brandWatch, regionIds: brandCount.regionIds, now: () => scannedAt, requestId, log,
+            Object.assign(entry, await runCompetition({
+              store, client, watch: brandWatch, regionIds: brandCount.regionIds, profileId: brandCount.profileId,
+              excludeAdvertiserIds: brandCount.exclude ?? [], scanId, now: () => new Date(), requestId, log,
               progress: ({ done, total }) => tracker.handle({ type: 'regions', watchId: 'brand-count', done, total }),
             }));
             tracker.handle({ type: 'done', watchId: 'brand-count' });
@@ -263,10 +264,12 @@ export function scanFromArgs(args, options) {
   if (brandArg != null) {
     const countries = (args.find(arg => arg.startsWith('--countries='))?.slice('--countries='.length) ?? '').split(',').filter(Boolean);
     const regionIds = [...new Set(countries.map(isoToRegionId))];
-    if (!brandArg || !countries.length || countries.length > 10 || regionIds.some(id => id == null)) {
-      throw new Error('Chọn một mục dự án và từ 1 đến 10 mã nước hợp lệ (vd. US,DE).');
+    if (!brandArg || countries.length > 10 || regionIds.some(id => id == null)) {
+      throw new Error('Chọn một mục dự án và tối đa 10 mã nước hợp lệ (vd. US,DE).');
     }
-    return scanOnce({ ...options, manual, requestId, brandCount: { watchId: brandArg, regionIds } });
+    const profileId = args.find(arg => arg.startsWith('--profile='))?.slice('--profile='.length) || null;
+    const exclude = (args.find(arg => arg.startsWith('--exclude='))?.slice('--exclude='.length) ?? '').split(',').filter(Boolean);
+    return scanOnce({ ...options, manual, requestId, brandCount: { watchId: brandArg, regionIds, profileId, exclude } });
   }
   return scanOnce({ ...options, watchId, probe, manual, quick, requestId, creativeIds: ids ? [...new Set(ids)] : null });
 }

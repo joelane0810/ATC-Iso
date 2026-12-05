@@ -281,20 +281,37 @@ export async function startServer({
       }
       const regionsRoute = path.match(/^\/api\/profiles\/([\w-]+)\/creatives\/([^/]*)\/regions$/);
       const groupRegionsRoute = path.match(/^\/api\/profiles\/([\w-]+)\/watches\/([a-z0-9-]+)\/(group-regions|regions)$/i);
-      const brandRoute = path.match(/^\/api\/profiles\/([\w-]+)\/watches\/([a-z0-9-]+)\/(brand-count|countries)$/i);
+      const brandRoute = path.match(/^\/api\/profiles\/([\w-]+)\/watches\/([a-z0-9-]+)\/(brand-count|countries|competition)$/i);
       // Số nhà quảng cáo theo nước của một mục dự án (đọc ATC có lọc nước + từ dữ liệu quốc gia đã lấy).
       if (method === 'GET' && brandRoute && brandRoute[3] === 'countries') {
         if (!await profileHasWatch(brandRoute[1], brandRoute[2])) return json(res, 404, { error: 'Hồ sơ này không theo dõi mục đó.', code: 'NOT_FOUND' });
         return json(res, 200, await store.brandCountries(brandRoute[1], brandRoute[2]));
       }
-      let brandCount = null;
-      if (method === 'POST' && brandRoute && brandRoute[3] === 'brand-count') {
-        const { countries } = await readBody(req);
-        const codes = Array.isArray(countries) ? [...new Set(countries.map(code => String(code).toUpperCase()))] : [];
-        if (!codes.length || codes.length > 10 || codes.some(code => !/^[A-Z]{2}$/.test(code))) {
-          return json(res, 400, { error: 'Gửi từ 1 đến 10 mã nước hai chữ (vd. ["US","DE"]).' });
+      // Kết quả đối thủ bất biến: ?scanId= cho một lượt cụ thể, không có thì lượt đủ gần nhất (?latest=any lấy cả lượt thiếu).
+      if (method === 'GET' && brandRoute && brandRoute[3] === 'competition') {
+        if (!await profileHasWatch(brandRoute[1], brandRoute[2])) return json(res, 404, { error: 'Hồ sơ này không theo dõi mục đó.', code: 'NOT_FOUND' });
+        const scanParam = params.get('scanId');
+        const found = scanParam
+          ? await store.getCompetitionResult(scanParam)
+          : await store.latestCompetitionResult(brandRoute[2], { completeOnly: params.get('latest') !== 'any' });
+        if (!found || found.watchId !== brandRoute[2]) {
+          return json(res, 404, { error: 'Chưa có kết quả đối thủ cho mục này.', code: 'NO_RESULT', readAt: new Date().toISOString() });
         }
-        brandCount = { watchId: brandRoute[2], countries: codes };
+        return json(res, 200, found);
+      }
+      let brandCount = null;
+      if (method === 'POST' && brandRoute && ['brand-count', 'competition'].includes(brandRoute[3])) {
+        const { countries = [], excludeAdvertiserIds = [] } = await readBody(req);
+        const codes = Array.isArray(countries) ? [...new Set(countries.map(code => String(code).toUpperCase()))] : null;
+        const minimum = brandRoute[3] === 'brand-count' ? 1 : 0;
+        if (!codes || codes.length < minimum || codes.length > 10 || codes.some(code => !/^[A-Z]{2}$/.test(code))) {
+          return json(res, 400, { error: `Gửi từ ${minimum} đến 10 mã nước hai chữ (vd. ["US","DE"]).`, code: 'BAD_COUNTRIES' });
+        }
+        const exclude = Array.isArray(excludeAdvertiserIds) ? [...new Set(excludeAdvertiserIds.map(String))] : null;
+        if (!exclude || exclude.length > 50 || exclude.some(id => !/^AR\d{6,30}$/.test(id))) {
+          return json(res, 400, { error: 'excludeAdvertiserIds là danh sách tối đa 50 mã AR….', code: 'BAD_EXCLUDE' });
+        }
+        brandCount = { watchId: brandRoute[2], countries: codes, profileId: brandRoute[1], exclude };
       }
       if (method === 'POST' && (path === '/api/scan' || regionsRoute || groupRegionsRoute || brandCount)) {
         let watchId = null;

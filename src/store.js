@@ -64,6 +64,11 @@ export function createStore(root, options) {
     // Biên nhận lệnh ghi theo request_id (mẫu GAC): chỉ lưu lệnh đã được nhận; cùng mã khác nội dung → 409.
     run(`CREATE TABLE IF NOT EXISTS request_receipts (
       request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status INTEGER NOT NULL, body TEXT NOT NULL, at TEXT NOT NULL)`);
+    // Kết quả đối thủ cho Loomline: bất biến theo lượt quét (một lượt một kết quả, không sửa sau khi ghi).
+    run(`CREATE TABLE IF NOT EXISTS competition_results (
+      scan_id INTEGER PRIMARY KEY, request_id TEXT, profile_id TEXT, watch_id TEXT NOT NULL, status TEXT NOT NULL,
+      read_at TEXT NOT NULL, body TEXT NOT NULL)`);
+    run('CREATE INDEX IF NOT EXISTS competition_results_watch ON competition_results (watch_id, read_at)');
     // Đếm nhanh: số ads Search đang chạy lấy từ 1 trang kết quả, không đi vào chi tiết.
     run(`CREATE TABLE IF NOT EXISTS quick_counts (
       watch_id TEXT PRIMARY KEY, at TEXT NOT NULL, running INTEGER NOT NULL, sampled INTEGER NOT NULL,
@@ -615,6 +620,50 @@ export function createStore(root, options) {
         GROUP BY r.region_id ORDER BY advertisers DESC, ads DESC`, pid, watchId)
         .map(row => ({ ...row, iso: regionIdToIso(row.regionId) }));
       return { watchId, live, stored, storedCoverage: { ads: totals.ads, withCountries: totals.checked } };
+    },
+    // Tên miền đã biết trong kho (đọc ATC trước đó, OCR, ảnh chụp) cho các mẫu — dùng khi ATC không trả tên miền.
+    storedDomainsFor(creativeIds) {
+      const ids = [...new Set(creativeIds)];
+      const rows = [];
+      for (let i = 0; i < ids.length; i += 500) {
+        const part = ids.slice(i, i + 500);
+        rows.push(...all(`SELECT id, domain, domain_source AS source FROM creatives
+          WHERE coalesce(trim(domain), '') != '' AND id IN (${part.map(() => '?').join(', ')})`, ...part));
+      }
+      return rows.map(row => [row.id, { domain: row.domain, source: row.source ?? 'atc' }]);
+    },
+    // Quốc gia đã lấy cho từng mẫu: giờ lấy + danh sách nước.
+    regionsFor(creativeIds) {
+      const ids = [...new Set(creativeIds)];
+      const out = [];
+      for (let i = 0; i < ids.length; i += 500) {
+        const part = ids.slice(i, i + 500);
+        const marks = part.map(() => '?').join(', ');
+        const checked = all(`SELECT id, regions_checked_at AS checkedAt FROM creatives WHERE id IN (${marks})`, ...part);
+        const regions = all(`SELECT creative_id AS id, region_id AS regionId FROM creative_regions WHERE creative_id IN (${marks})`, ...part);
+        for (const row of checked) {
+          out.push([row.id, { checkedAt: row.checkedAt, regions: regions.filter(r => r.id === row.id).map(r => ({ regionId: r.regionId, iso: regionIdToIso(r.regionId) })) }]);
+        }
+      }
+      return out;
+    },
+    saveCompetitionResult(result) {
+      if (result.scanId == null) throw new Error('Kết quả đối thủ cần số lượt quét.');
+      const inserted = run(`INSERT INTO competition_results (scan_id, request_id, profile_id, watch_id, status, read_at, body)
+        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(scan_id) DO NOTHING`,
+      result.scanId, result.requestId ?? null, result.profileId ?? null, result.watchId, result.status, result.readAt, JSON.stringify(result));
+      if (!inserted.changes) throw new Error('Kết quả của lượt quét này đã ghi, không ghi đè.');
+    },
+    getCompetitionResult(scanId) {
+      if (!hasTable('competition_results')) return null;
+      const row = get('SELECT body FROM competition_results WHERE scan_id = ?', Number(scanId));
+      return row ? JSON.parse(row.body) : null;
+    },
+    latestCompetitionResult(watchId, { completeOnly = false } = {}) {
+      if (!hasTable('competition_results')) return null;
+      const row = get(`SELECT body FROM competition_results WHERE watch_id = ? ${completeOnly ? "AND status = 'ok'" : ''}
+        ORDER BY read_at DESC, scan_id DESC LIMIT 1`, watchId);
+      return row ? JSON.parse(row.body) : null;
     },
     setQuickCount(watchId, { at, running, sampled, more, total = null, raw = null }) {
       run(`INSERT INTO quick_counts (watch_id, at, running, sampled, more, total, raw) VALUES (?, ?, ?, ?, ?, ?, ?)

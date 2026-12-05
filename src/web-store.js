@@ -1,6 +1,6 @@
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 
-const readMethods = ['listProfiles', 'getWatchlist', 'getGroups', 'getTrash', 'isWatchActive', 'getScanLog', 'getLastScan', 'getScanningWatchId', 'getSummary', 'getSeries', 'suggest', 'listAdsForProfile', 'imagesDir', 'watchOwners', 'groupCreativeIds', 'getScan', 'findScanByRequest', 'listScans', 'brandCountries', 'getReceipt'];
+const readMethods = ['listProfiles', 'getWatchlist', 'getGroups', 'getTrash', 'isWatchActive', 'getScanLog', 'getLastScan', 'getScanningWatchId', 'getSummary', 'getSeries', 'suggest', 'listAdsForProfile', 'imagesDir', 'watchOwners', 'groupCreativeIds', 'getScan', 'findScanByRequest', 'listScans', 'brandCountries', 'getReceipt', 'getCompetitionResult', 'latestCompetitionResult'];
 const writeMethods = ['addProfile', 'addWatch', 'removeWatch', 'setWatchGroup', 'addGroup', 'renameGroup', 'removeGroup',
   'removeWatches', 'restoreWatches', 'purgeWatches', 'beginScanWithReceipt', 'saveReceipt', 'reconcileRunningScans'];
 
