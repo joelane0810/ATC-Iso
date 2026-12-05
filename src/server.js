@@ -345,7 +345,7 @@ export async function startServer({
             throw new Error('Mục theo dõi không hợp lệ.');
           }
         }
-        if (await scanning() || scanPending) return json(res, 409, { error: 'Đang có lượt quét.' });
+        if (await scanning() || scanPending) return json(res, 409, { error: 'Đang có lượt quét.', code: 'SCAN_BUSY', readAt: new Date().toISOString() });
         scanPending = true;
         pendingWatchId = brandCount ? 'brand-count' : regionsRoute || groupRegionsRoute ? 'regions' : quick ? 'quick' : watchId;
         let validated = false;

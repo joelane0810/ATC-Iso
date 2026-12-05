@@ -384,7 +384,8 @@ test('region requests use the scan lock and require a creative from the profile'
   await withLock(lockPath, async () => {
     const response = await post();
     assert.equal(response.status, 409);
-    assert.deepEqual(await response.json(), { error: 'Đang có lượt quét.' });
+    const busy = await response.json();
+    assert.deepEqual([busy.error, busy.code], ['Đang có lượt quét.', 'SCAN_BUSY']);
   });
   assert.equal(launched, 0);
   const time = new Date(+new Date(resumeAt) + 7 * 3_600_000).toISOString().slice(11, 16);
