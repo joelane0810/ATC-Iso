@@ -61,6 +61,9 @@ export function createStore(root, options) {
       ads INTEGER NOT NULL, running INTEGER NOT NULL, pages INTEGER NOT NULL, complete INTEGER NOT NULL,
       total INTEGER, total_max INTEGER, advertiser_ids TEXT NOT NULL, request_id TEXT,
       PRIMARY KEY (watch_id, region_id))`);
+    // Biên nhận lệnh ghi theo request_id (mẫu GAC): chỉ lưu lệnh đã được nhận; cùng mã khác nội dung → 409.
+    run(`CREATE TABLE IF NOT EXISTS request_receipts (
+      request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status INTEGER NOT NULL, body TEXT NOT NULL, at TEXT NOT NULL)`);
     // Đếm nhanh: số ads Search đang chạy lấy từ 1 trang kết quả, không đi vào chi tiết.
     run(`CREATE TABLE IF NOT EXISTS quick_counts (
       watch_id TEXT PRIMARY KEY, at TEXT NOT NULL, running INTEGER NOT NULL, sampled INTEGER NOT NULL,
@@ -430,6 +433,35 @@ export function createStore(root, options) {
     },
     beginScan(at, watchId = null, requestId = null) {
       return transaction(() => saveScan({ at, status: 'running', watchId, ...(requestId ? { requestId } : {}) }));
+    },
+    // Máy chủ mở lượt quét và ghi biên nhận trong CÙNG một giao dịch, trước khi chạy tiến trình quét.
+    beginScanWithReceipt({ at, watchId = null, requestId, fingerprint, kind = 'scan', target = null }) {
+      return transaction(() => {
+        const scanId = saveScan({ at, status: 'running', watchId, requestId, kind, ...(target ? { target } : {}) });
+        const body = JSON.stringify({ scanning: true, requestId, scanId });
+        run('INSERT INTO request_receipts (request_id, fingerprint, status, body, at) VALUES (?, ?, 202, ?, ?)',
+          requestId, fingerprint, body, at);
+        return scanId;
+      });
+    },
+    getReceipt(requestId) {
+      return get('SELECT request_id AS requestId, fingerprint, status, body, at FROM request_receipts WHERE request_id = ?', requestId) ?? null;
+    },
+    saveReceipt(requestId, fingerprint, status, body, at = now().toISOString()) {
+      transaction(() => run(`INSERT INTO request_receipts (request_id, fingerprint, status, body, at) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(request_id) DO NOTHING`, requestId, fingerprint, status, body, at));
+    },
+    // Lượt "running" mà không còn tiến trình nào giữ khoá quét: chốt lỗi process_lost (bền vững, theo request_id).
+    reconcileRunningScans({ olderThan, at = now().toISOString() } = {}) {
+      return transaction(() => {
+        const rows = all(`SELECT id, entry FROM scans WHERE status = 'running'${olderThan ? ' AND at < ?' : ''}`, ...(olderThan ? [olderThan] : []));
+        for (const row of rows) {
+          const entry = { ...JSON.parse(row.entry), status: 'error', errorKind: 'process_lost',
+            error: 'Tiến trình quét dừng giữa chừng (mất tiến trình), lượt này không có kết quả.', reconciledAt: at };
+          run('UPDATE scans SET status = ?, error = ?, entry = ? WHERE id = ?', 'error', entry.error, JSON.stringify(entry), row.id);
+        }
+        return rows.map(row => row.id);
+      });
     },
     // Tra một lượt quét cho bên ngoài: trạng thái, lý do chưa đủ, độ phủ, loại lỗi.
     getScan(id) {

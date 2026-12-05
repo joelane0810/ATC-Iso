@@ -1,8 +1,8 @@
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 
-const readMethods = ['listProfiles', 'getWatchlist', 'getGroups', 'getTrash', 'isWatchActive', 'getScanLog', 'getLastScan', 'getScanningWatchId', 'getSummary', 'getSeries', 'suggest', 'listAdsForProfile', 'imagesDir', 'watchOwners', 'groupCreativeIds', 'getScan', 'findScanByRequest', 'listScans', 'brandCountries'];
+const readMethods = ['listProfiles', 'getWatchlist', 'getGroups', 'getTrash', 'isWatchActive', 'getScanLog', 'getLastScan', 'getScanningWatchId', 'getSummary', 'getSeries', 'suggest', 'listAdsForProfile', 'imagesDir', 'watchOwners', 'groupCreativeIds', 'getScan', 'findScanByRequest', 'listScans', 'brandCountries', 'getReceipt'];
 const writeMethods = ['addProfile', 'addWatch', 'removeWatch', 'setWatchGroup', 'addGroup', 'renameGroup', 'removeGroup',
-  'removeWatches', 'restoreWatches', 'purgeWatches'];
+  'removeWatches', 'restoreWatches', 'purgeWatches', 'beginScanWithReceipt', 'saveReceipt', 'reconcileRunningScans'];
 
 export function createWebStore(root) {
   const worker = new Worker(new URL(import.meta.url), { workerData: root });

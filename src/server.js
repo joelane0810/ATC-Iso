@@ -2,7 +2,7 @@ import { isSqliteBusy } from './db.js';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { ADFRAME_HTML } from './preview-snapshot.js';
 import { measureMemory } from './memory.js';
-import { createIdempotency, validIdempotencyKey } from './idempotency.js';
+import { scanResumeAt } from './scan-rest.js';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -102,9 +102,14 @@ async function serveFile(res, dir, name, headers = {}) {
 
 export async function startServer({
   store, port = 4317, host = '127.0.0.1', triggerScan, isScanning, waitForAcquisition = false, lanUrls = () => [], access = null, accessStatus = () => null, readScanProgress = () => null, imagingStatus = () => null, backupStatus = async () => null, runBackupNow = null,
-  idempotencyFile = null,
+  apiKeys = null, reconcileScans = async () => [],
 }) {
-  const idempotency = createIdempotency({ file: idempotencyFile });
+  const inFlight = new Set();
+  const validRequestId = (value) => typeof value === 'string' && /^[\w.:-]{8,128}$/.test(value);
+  const profileHasWatch = async (pid, wid) => {
+    if (!store.getWatchlist) return true;
+    try { return (await store.getWatchlist(pid)).some(watch => watch.id === wid); } catch { return false; }
+  };
   const hasCreativeForProfile = store.hasCreativeForProfile?.bind(store);
   const webStore = store.forWeb?.();
   store = webStore ?? store;
@@ -123,32 +128,75 @@ export async function startServer({
       const params = new URL(req.url, 'http://localhost').searchParams;
       // API có phiên bản: /api/v1/... là đường chính thức cho bên ngoài (Loomline); /api/... giữ cho giao diện.
       if (path.startsWith('/api/')) res.setHeader?.('X-API-Version', '1');
-      if (path === '/api/v1' || path.startsWith('/api/v1/')) path = '/api' + path.slice(7);
-      if (method === 'GET' && path === '/api/meta') {
-        return json(res, 200, { app: 'atc-iso', apiVersion: 1, idempotency: 'Idempotency-Key', scanStatuses: ['running', 'ok', 'partial', 'blocked', 'error', 'cooldown'] });
-      }
-      // Mã yêu cầu chống tạo trùng cho mọi lệnh POST/PATCH/DELETE có gửi Idempotency-Key.
-      const idemKey = req.headers['idempotency-key'];
-      if (idemKey != null && path.startsWith('/api/') && method !== 'GET') {
-        if (!validIdempotencyKey(idemKey)) return json(res, 400, { error: 'Idempotency-Key phải dài 8–128 ký tự (chữ, số, . _ : -).' });
-        const raw = await readRaw(req);
-        const begun = idempotency.begin(idemKey, `${method} ${path} ${raw.toString('utf8')}`);
-        if (begun.state === 'conflict') return json(res, 422, { error: 'Idempotency-Key này đã dùng cho một yêu cầu khác.' });
-        if (begun.state === 'pending') return json(res, 409, { error: 'Yêu cầu cùng mã đang được xử lý.' });
-        if (begun.state === 'done') {
-          res.setHeader?.('Idempotent-Replay', 'true');
-          res.writeHead(begun.status, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(begun.body ?? '');
+      const isV1 = path === '/api/v1' || path.startsWith('/api/v1/');
+      if (isV1) path = '/api' + path.slice(7);
+      // Cổng cho Loomline (mẫu GAC): /api/v1 cần khoá — khoá đọc cho GET, khoá ghi cho lệnh ghi.
+      if (isV1 && apiKeys) {
+        const token = String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
+        const allowed = method === 'GET' ? [apiKeys.read, apiKeys.write] : [apiKeys.write];
+        if (!token || !allowed.includes(token)) {
+          return json(res, 401, { error: method === 'GET' ? 'Thiếu hoặc sai khoá đọc.' : 'Thiếu hoặc sai khoá ghi.', code: 'UNAUTHORIZED' });
         }
-        const writeHead = res.writeHead.bind(res);
-        const end = res.end.bind(res);
-        let statusCode = 200;
-        res.writeHead = (code, ...rest) => { statusCode = code; return writeHead(code, ...rest); };
-        res.end = (body, ...rest) => {
-          idempotency.finish(idemKey, statusCode, body == null ? '' : String(body));
-          return end(body, ...rest);
-        };
-        req.requestId = idemKey;
+      }
+      if (method === 'GET' && path === '/api/meta') {
+        return json(res, 200, {
+          app: 'atc-iso', apiVersion: 1, readAt: new Date().toISOString(),
+          auth: { read: 'Authorization: Bearer <khoá đọc>', write: 'Authorization: Bearer <khoá ghi>' },
+          requestId: 'X-Request-Id hoặc request_id; cùng mã khác nội dung → 409 REQUEST_ID_CONFLICT',
+          scanStatuses: ['running', 'ok', 'partial', 'blocked', 'error', 'cooldown'],
+          docs: '/api/v1/schema',
+        });
+      }
+      // Lệnh ghi có request_id: v1 bắt buộc (header X-Request-Id / Idempotency-Key hoặc request_id trong nội dung).
+      // Đã nhận rồi: cùng nội dung → phát lại biên nhận; khác nội dung → 409. Chỉ lệnh được NHẬN mới có biên nhận.
+      if (method !== 'GET' && path.startsWith('/api/') && path !== '/api/backup') {
+        const raw = (await readRaw(req)).toString('utf8');
+        let bodyId = null;
+        try { bodyId = JSON.parse(raw || '{}')?.request_id ?? null; } catch {}
+        const requestId = req.headers['x-request-id'] ?? req.headers['idempotency-key'] ?? bodyId;
+        if (requestId != null) {
+          if (!validRequestId(requestId)) return json(res, 400, { error: 'request_id phải dài 8–128 ký tự (chữ, số, . _ : -).', code: 'BAD_REQUEST_ID' });
+          let content = raw;
+          try { const { request_id: _drop, ...rest } = JSON.parse(raw || '{}'); content = JSON.stringify(rest); } catch {}
+          const fingerprint = `${method} ${path} ${content}`;
+          const receipt = await store.getReceipt(requestId);
+          if (receipt) {
+            if (receipt.fingerprint !== fingerprint) {
+              return json(res, 409, { error: 'request_id này đã dùng cho một lệnh khác.', code: 'REQUEST_ID_CONFLICT', requestId });
+            }
+            res.setHeader?.('Idempotent-Replay', 'true');
+            res.writeHead(receipt.status, { 'Content-Type': 'application/json; charset=utf-8' });
+            return res.end(receipt.body);
+          }
+          if (inFlight.has(requestId)) return json(res, 409, { error: 'Lệnh cùng request_id đang được xử lý.', code: 'REQUEST_IN_FLIGHT', requestId });
+          inFlight.add(requestId);
+          res.on?.('close', () => inFlight.delete(requestId));
+          req.requestId = requestId;
+          req.requestFingerprint = fingerprint;
+          // Lệnh ghi thường (không phải quét): lưu biên nhận cho lần trả lời thành công TRƯỚC khi gửi đi;
+          // lưu lỗi thì trả lỗi, không im lặng.
+          const writeHead = res.writeHead.bind(res);
+          const end = res.end.bind(res);
+          let pending = null;
+          res.writeHead = (code, headers) => { pending = { code, headers }; return res; };
+          res.end = (body) => {
+            const finish = () => {
+              inFlight.delete(requestId);
+              if (pending) writeHead(pending.code, pending.headers);
+              return end(body);
+            };
+            if (!pending || pending.code < 200 || pending.code >= 300 || req.receiptSaved) return finish();
+            Promise.resolve(store.saveReceipt(requestId, fingerprint, pending.code, body == null ? '' : String(body)))
+              .then(finish, (error) => {
+                pending = { code: 500, headers: { 'Content-Type': 'application/json; charset=utf-8' } };
+                body = JSON.stringify({ error: 'Không lưu được biên nhận: ' + error.message, code: 'RECEIPT_FAILED' });
+                finish();
+              });
+            return res;
+          };
+        } else if (isV1) {
+          return json(res, 400, { error: 'Lệnh ghi qua /api/v1 cần request_id.', code: 'REQUEST_ID_REQUIRED' });
+        }
       }
       if (path === '/api/profiles') {
         if (method === 'GET') return json(res, 200, await store.listProfiles());
@@ -159,6 +207,39 @@ export async function startServer({
         }
       }
       if (method === 'GET' && path === '/api/memory') return json(res, 200, await measureMemory());
+      // Sức khoẻ cho Loomline: app tự báo lỗi của mình (chặn, nghỉ, mất phiên, mất tiến trình, phản hồi lạ),
+      // giờ đọc, và lần đọc đủ gần nhất của từng mục. Không trả rỗng im lặng.
+      if (method === 'GET' && path === '/api/health') {
+        const readAt = new Date().toISOString();
+        await reconcileScans().catch(() => []);
+        const scansList = (await store.listScans?.(200)) ?? [];
+        const active = await scanning();
+        const history = (await store.getScanLog?.()) ?? [];
+        const resumeAt = scanResumeAt(history);
+        const last = scansList.find(scan => scan.status !== 'running') ?? null;
+        const lastGood = scansList.find(scan => scan.status === 'ok' && !scan.light) ?? null;
+        const perWatch = new Map();
+        for (const scan of [...scansList].reverse()) {
+          for (const item of scan.coverage?.items ?? []) {
+            if (item.complete) perWatch.set(item.watchId, { watchId: item.watchId, lastCompleteReadAt: item.finishedAt ?? scan.at, scanId: scan.scanId });
+          }
+        }
+        const problems = [];
+        if (resumeAt) problems.push({ code: 'SCAN_COOLDOWN', message: 'Đang nghỉ sau khi Google chặn.', resumeAt });
+        if (last && ['blocked', 'error'].includes(last.status)) {
+          problems.push({ code: (last.errorKind ?? last.status).toUpperCase(), message: last.error ?? last.status, scanId: last.scanId, at: last.at });
+        }
+        const lost = scansList.filter(scan => scan.errorKind === 'process_lost' && Date.parse(scan.at) > Date.now() - 86_400_000);
+        if (lost.length) problems.push({ code: 'PROCESS_LOST', message: `${lost.length} lượt quét mất tiến trình trong 24 giờ`, scanIds: lost.map(scan => scan.scanId) });
+        return json(res, 200, {
+          ok: problems.length === 0, app: 'atc-iso', apiVersion: 1, readAt, scanning: active,
+          cooldown: resumeAt ? { resumeAt } : null,
+          lastScan: last && { scanId: last.scanId, status: last.status, at: last.at, errorKind: last.errorKind ?? null, partialReasons: last.partialReasons ?? null },
+          lastCompleteScanAt: lastGood?.at ?? null,
+          watches: [...perWatch.values()],
+          problems,
+        });
+      }
       // Lượt quét: tra theo số lượt hoặc theo mã yêu cầu đã gửi khi bắt đầu, để bên gọi xác nhận đã xong và đủ hay chưa.
       const scanRoute = path.match(/^\/api\/scans(?:\/(\d+))?$/);
       if (method === 'GET' && scanRoute) {
@@ -203,6 +284,7 @@ export async function startServer({
       const brandRoute = path.match(/^\/api\/profiles\/([\w-]+)\/watches\/([a-z0-9-]+)\/(brand-count|countries)$/i);
       // Số nhà quảng cáo theo nước của một mục dự án (đọc ATC có lọc nước + từ dữ liệu quốc gia đã lấy).
       if (method === 'GET' && brandRoute && brandRoute[3] === 'countries') {
+        if (!await profileHasWatch(brandRoute[1], brandRoute[2])) return json(res, 404, { error: 'Hồ sơ này không theo dõi mục đó.', code: 'NOT_FOUND' });
         return json(res, 200, await store.brandCountries(brandRoute[1], brandRoute[2]));
       }
       let brandCount = null;
@@ -260,11 +342,37 @@ export async function startServer({
           if (watchId && store.isWatchActive && !await store.isWatchActive(watchId)) {
             throw Object.assign(new Error('Không tìm thấy mục theo dõi.'), { code: 'NOT_FOUND' });
           }
+          // Lệnh theo hồ sơ: hồ sơ phải đang theo dõi mục đó.
+          const scoped = brandRoute ?? groupRegionsRoute;
+          if (scoped && !await profileHasWatch(scoped[1], scoped[2])) {
+            return json(res, 404, { error: 'Hồ sơ này không theo dõi mục đó.', code: 'NOT_FOUND' });
+          }
+          // Lệnh từ Loomline (v1) tôn trọng giờ nghỉ sau khi bị chặn; chỉ bấm tay trên app mới được vượt.
+          if (isV1 && store.getScanLog) {
+            const resumeAt = scanResumeAt(await store.getScanLog());
+            if (resumeAt) return json(res, 409, { error: 'Đang nghỉ sau khi Google chặn.', code: 'SCAN_COOLDOWN', resumeAt, readAt: new Date().toISOString() });
+          }
           validated = true;
         } finally {
           if (!validated) {
             scanPending = false;
             pendingWatchId = null;
+          }
+        }
+        // Mở lượt + biên nhận trong cùng một giao dịch, trước khi chạy tiến trình quét.
+        let scanId = null;
+        if (store.beginScanWithReceipt) {
+          try {
+            scanId = await store.beginScanWithReceipt({
+              at: new Date().toISOString(), watchId: pendingWatchId, requestId,
+              fingerprint: req.requestFingerprint ?? `ui ${method} ${path} ${requestId}`,
+              kind: brandCount ? 'competition' : creativeIds ? 'regions' : quick ? 'quick' : 'scan',
+            });
+            req.receiptSaved = true;
+          } catch (error) {
+            scanPending = false;
+            pendingWatchId = null;
+            throw error;
           }
         }
         const accepted = new Promise((resolve, reject) => {
@@ -273,7 +381,7 @@ export async function startServer({
             acknowledged = true;
             resolve({});
           };
-          Promise.resolve().then(() => triggerScan(acquired, watchId, creativeIds, { ...(quick ? { quick } : { automatic }), requestId, ...(brandCount ? { brandCount } : {}) })).then(acquired, (error) => {
+          Promise.resolve().then(() => triggerScan(acquired, watchId, creativeIds, { ...(quick ? { quick } : { automatic }), requestId, scanId, manual: !isV1, ...(brandCount ? { brandCount } : {}) })).then(acquired, (error) => {
             if (error.code === 'SCAN_BUSY') resolve({ busy: true });
             else if (error.code === 'SCAN_COOLDOWN') resolve({ resumeAt: error.resumeAt });
             else {
@@ -286,7 +394,7 @@ export async function startServer({
         const { busy, resumeAt } = await accepted;
         if (busy) return json(res, 409, { error: 'Đang có lượt quét.' });
         if (resumeAt) return regionsCooldown(res, resumeAt);
-        return json(res, 202, { scanning: true, requestId });
+        return json(res, 202, { scanning: true, requestId, ...(scanId ? { scanId } : {}) });
       }
 
       const profile = path.match(/^\/api\/profiles\/([\w-]+)\/(watchlist|ads|summary|series|groups|trash)(?:\/([\w.-]+))?$/);

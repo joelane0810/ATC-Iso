@@ -404,39 +404,61 @@ test('region requests use the scan lock and require a creative from the profile'
   assert.deepEqual(automaticRequests, [true, false]);
 });
 
-test('versioned API: meta, idempotent scan start with a request id, and scan lookup', async (t) => {
+test('versioned API: keys, request_id receipts, cooldown for plugin calls, scan lookup and health', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'atc-api-v1-'));
   const store = createStore(root);
   t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  const profile = store.addProfile('Dai');
+  const watch = store.addWatch(profile.id, 'brand.com');
   const triggered = [];
+  const keys = { read: 'read-key-123', write: 'write-key-456' };
   const request = await startRequest(t, {
-    store, port: 0, isScanning: () => false, idempotencyFile: join(root, 'idem.json'),
+    store, port: 0, isScanning: () => false, apiKeys: keys,
     triggerScan: async (acquired, watchId, creativeIds, options) => {
-      triggered.push(options.requestId);
-      const id = store.beginScan(new Date().toISOString(), null, options.requestId);
-      store.appendScanLog({ scanId: id, at: new Date().toISOString(), status: 'partial', watched: 1, newAds: 0,
+      triggered.push(options);
+      store.appendScanLog({ scanId: options.scanId, at: new Date().toISOString(), status: 'partial', watched: 1, newAds: 0,
         requestId: options.requestId, partialReasons: ['1 mục quét chưa đủ'],
         coverage: { watches: 1, complete: 0, items: [{ watchId: 'w', stopReason: 'page_limit', complete: false }] } });
       acquired();
     },
   });
-  const meta = await request('/api/v1/meta');
+  assert.equal((await request('/api/v1/meta')).status, 401);
+  const read = { authorization: 'Bearer read-key-123' };
+  const write = { authorization: 'Bearer write-key-456', 'content-type': 'application/json' };
+  const meta = await request('/api/v1/meta', { headers: read });
   assert.equal(meta.headers.get('x-api-version'), '1');
   assert.equal((await meta.json()).apiVersion, 1);
-  const headers = { 'content-type': 'application/json', 'idempotency-key': 'loomline-scan-0001' };
-  const first = await request('/api/v1/scan', { method: 'POST', headers, body: '{}' });
+  assert.equal((await request('/api/v1/scan', { method: 'POST', headers: { ...read, 'content-type': 'application/json' }, body: '{}' })).status, 401);
+  assert.equal((await request('/api/v1/scan', { method: 'POST', headers: write, body: '{}' })).status, 400);
+  const first = await request('/api/v1/scan', { method: 'POST', headers: { ...write, 'x-request-id': 'loomline-scan-0001' }, body: '{}' });
   assert.equal(first.status, 202);
-  assert.equal((await first.json()).requestId, 'loomline-scan-0001');
-  await new Promise(resolve => setTimeout(resolve, 20));
-  const again = await request('/api/v1/scan', { method: 'POST', headers, body: '{}' });
+  const accepted = await first.json();
+  assert.equal(accepted.requestId, 'loomline-scan-0001');
+  assert.ok(accepted.scanId);
+  assert.equal(triggered[0].manual, false, 'lệnh plugin không được vượt giờ nghỉ');
+  const again = await request('/api/v1/scan', { method: 'POST', headers: write, body: JSON.stringify({ request_id: 'loomline-scan-0001' }) });
   assert.equal(again.status, 202);
   assert.equal(again.headers.get('idempotent-replay'), 'true');
-  assert.deepEqual(triggered, ['loomline-scan-0001']);
-  const clash = await request('/api/v1/scan', { method: 'POST', headers, body: '{"watchId":"x"}' });
-  assert.equal(clash.status, 422);
-  const found = await (await request('/api/v1/scans?requestId=loomline-scan-0001')).json();
+  assert.equal(triggered.length, 1);
+  const clash = await request('/api/v1/scan', { method: 'POST', headers: { ...write, 'x-request-id': 'loomline-scan-0001' }, body: '{"watchId":"x"}' });
+  assert.equal(clash.status, 409);
+  assert.equal((await clash.json()).code, 'REQUEST_ID_CONFLICT');
+  const found = await (await request('/api/v1/scans?requestId=loomline-scan-0001', { headers: read })).json();
   assert.equal(found.status, 'partial');
-  assert.equal(found.coverage.items[0].stopReason, 'page_limit');
-  assert.equal((await (await request(`/api/v1/scans/${found.scanId}`)).json()).requestId, 'loomline-scan-0001');
-  assert.equal((await request('/api/v1/scans?requestId=khong-co')).status, 404);
+  assert.equal(found.scanId, accepted.scanId);
+  assert.equal((await request('/api/v1/scans?requestId=khong-co-ma', { headers: read })).status, 404);
+  // Đang nghỉ sau chặn: lệnh plugin bị từ chối 409 SCAN_COOLDOWN, không có biên nhận (gửi lại sau được).
+  store.appendScanLog({ at: new Date().toISOString(), status: 'blocked', errorKind: 'captcha', error: 'Google bắt xác minh', resumeAt: new Date(Date.now() + 3600_000).toISOString() });
+  const cool = await request('/api/v1/scan', { method: 'POST', headers: { ...write, 'x-request-id': 'loomline-scan-0002' }, body: '{}' });
+  assert.equal(cool.status, 409);
+  assert.equal((await cool.json()).code, 'SCAN_COOLDOWN');
+  assert.equal(store.getReceipt('loomline-scan-0002'), null);
+  // Hồ sơ không theo dõi mục: không đọc được số theo nước.
+  assert.equal((await request(`/api/v1/profiles/khac/watches/${watch.id}/countries`, { headers: read })).status, 404);
+  // Lượt "running" mồ côi được chốt lỗi khi đọc sức khoẻ.
+  const orphan = store.beginScan(new Date(Date.now() - 10 * 60_000).toISOString(), null, 'mo-coi-0001');
+  const health = await (await request('/api/v1/health', { headers: read })).json();
+  assert.equal(health.ok, false);
+  assert.ok(health.problems.some(problem => problem.code === 'SCAN_COOLDOWN'));
+  assert.equal(store.getScan(orphan).status, 'running', 'máy chủ thử không gắn bộ chốt');
 });

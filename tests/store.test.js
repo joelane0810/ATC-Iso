@@ -817,3 +817,14 @@ test('groupCreativeIds lists a project inside an advertiser and skips ads checke
   const group = store.getSummary(id, { now }).watches[0].groups.find(g => g.key === key);
   assert.deepEqual(group.regionsChecked, { latest: now.toISOString(), oldest: now.toISOString() });
 });
+
+test('scan rows opened with a receipt are reconciled when their process is lost', (t) => {
+  const { store } = setup(t);
+  const at = '2026-12-05T10:00:00.000Z';
+  const id = store.beginScanWithReceipt({ at, requestId: 'req-abc-123', fingerprint: 'POST /api/scan {}' });
+  assert.deepEqual(JSON.parse(store.getReceipt('req-abc-123').body), { scanning: true, requestId: 'req-abc-123', scanId: id });
+  assert.deepEqual(store.reconcileRunningScans({ olderThan: '2026-12-05T09:00:00.000Z' }), []);
+  assert.deepEqual(store.reconcileRunningScans({ olderThan: '2026-12-05T11:00:00.000Z' }), [id]);
+  const scan = store.findScanByRequest('req-abc-123');
+  assert.deepEqual([scan.status, scan.errorKind], ['error', 'process_lost']);
+});

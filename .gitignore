@@ -3,3 +3,5 @@ chrome-profile/
 data/.scan.lock
 logs/
 backup-key.txt
+data/api-keys.json
+data/idempotency.json

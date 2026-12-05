@@ -9,6 +9,7 @@ import { createAccess, readAccessConfig } from '../src/access/index.js';
 import { createSnapshotBackfill } from '../src/preview-snapshot.js';
 import { readProgress } from '../src/scan-progress.js';
 import { backupDue, readBackupStatus, runBackup } from '../src/backup.js';
+import { loadApiKeys } from '../src/api-keys.js';
 import { readFileSync } from 'node:fs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -16,14 +17,15 @@ const scanScript = fileURLToPath(new URL('./scan.js', import.meta.url));
 
 let afterScan = () => {};
 
-function triggerScan(acquired, watchId, creativeIds, { automatic = false, probe = false, quick = false, requestId = null, brandCount = null } = {}) {
+function triggerScan(acquired, watchId, creativeIds, { automatic = false, probe = false, quick = false, requestId = null, brandCount = null, scanId = null, manual = true } = {}) {
   return new Promise((resolve, reject) => {
     const args = brandCount ? [`--brand-count=${brandCount.watchId}`, `--countries=${brandCount.countries.join(',')}`]
       : creativeIds ? [`--regions=${creativeIds.join(',')}`] : watchId ? [`--watch=${watchId}`] : [];
-    if (!automatic && !probe) args.push('--manual');
+    if (!automatic && !probe && manual) args.push('--manual');
     if (probe) args.push('--probe');
     if (quick) args.push('--quick');
     if (requestId && /^[\w.:-]{1,128}$/.test(requestId)) args.push(`--request-id=${requestId}`);
+    if (Number.isSafeInteger(scanId)) args.push(`--scan-id=${scanId}`);
     const child = fork(scanScript, args, { cwd: root, stdio: ['inherit', 'inherit', 'inherit', 'ipc'] });
     let busy = false;
     child.once('message', state => {
@@ -45,9 +47,17 @@ function triggerScan(acquired, watchId, creativeIds, { automatic = false, probe 
   });
 }
 
-const host = process.env.ATC_HOST || '0.0.0.0';
+const accessConfig = readAccessConfig(root);
+// Có cổng atc-iso (Tailscale) thì máy chủ chỉ nghe trong máy; máy khác vào qua cổng, Loomline gọi 127.0.0.1.
+const host = process.env.ATC_HOST || (accessConfig.gateway ? '127.0.0.1' : '0.0.0.0');
 const store = createStore(root);
-const access = createAccess(readAccessConfig(root));
+const access = createAccess(accessConfig);
+const apiKeys = loadApiKeys(root);
+// Lượt "running" còn sót từ lần chạy trước mà không còn tiến trình giữ khoá: chốt lỗi process_lost.
+if (!isScanLocked(join(root, 'data', '.scan.lock'))) {
+  const lost = store.reconcileRunningScans();
+  if (lost.length) console.error(`Chốt ${lost.length} lượt quét mất tiến trình: ${lost.join(', ')}`);
+}
 const isScanning = () => isScanLocked(join(root, 'data', '.scan.lock'));
 const server = await startServer({
   host,
@@ -56,12 +66,16 @@ const server = await startServer({
   waitForAcquisition: true,
   isScanning,
   access,
-  lanUrls: () => host === '0.0.0.0' ? access.urls(server.address().port) : [],
+  lanUrls: () => access.urls(server.address().port),
+  apiKeys,
+  reconcileScans: async () => {
+    if (await isScanning()) return [];
+    return store.reconcileRunningScans({ olderThan: new Date(Date.now() - 2 * 60_000).toISOString() });
+  },
   accessStatus: () => access.status(),
   readScanProgress: () => readProgress(root),
   imagingStatus: () => ({ ...backfillSnapshots.progress, queue: store.snapshotQueue(20) }),
   backupStatus: () => readBackupStatus(root),
-  idempotencyFile: join(root, 'data', 'idempotency.json'),
   runBackupNow: () => runDailyBackup({ force: true }),
 });
 access.start({ root, port: server.address().port, log: message => console.error(message) });

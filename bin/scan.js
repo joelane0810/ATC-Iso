@@ -97,9 +97,14 @@ const projectRoot = fileURLToPath(new URL('../', import.meta.url));
 export async function scanOnce({
   root = projectRoot, store = createStore(root), open = openChromeClient,
   sync = syncData, log = console.error, onAcquired = () => {}, watchId = null, creativeIds = null, probe = false,
-  manual = false, quick = false, requestId = null, brandCount = null,
+  manual = false, quick = false, requestId = null, brandCount = null, presetScanId = null,
   tabBudget = () => acquireTabBudget({ log }),
 } = {}) {
+  // Lượt do máy chủ mở sẵn (có biên nhận): kết thúc sớm vẫn phải chốt trạng thái, không để "running" mồ côi.
+  const finishPreset = async (fields) => {
+    if (presetScanId) await store.appendScanLog({ scanId: presetScanId, at: new Date().toISOString(), watched: 0, newAds: 0,
+      ...(requestId ? { requestId } : {}), ...fields });
+  };
   return withLock(join(root, 'data', '.scan.lock'), async () => {
     if (!creativeIds) await store.purgeExpiredTrash?.();
     const history = (await store.getScanLog?.()) ?? [];
@@ -120,6 +125,7 @@ export async function scanOnce({
     if (probe) {
       if (resumeAt || !watches.length) {
         onAcquired();
+        await finishPreset({ status: 'cooldown', resumeAt });
         return { status: 'cooldown', resumeAt };
       }
       Object.assign(scanOptions, { onlyWatchIds: [watches[0].id], maxPages: 1, maxDetails: 0, skipCaptures: true });
@@ -132,6 +138,7 @@ export async function scanOnce({
       if (!ids.length) {
         onAcquired();
         log('Không có nhà quảng cáo nào cần đếm nhanh.');
+        await finishPreset({ status: 'ok', note: 'Không có nhà quảng cáo nào cần đếm nhanh.' });
         return 'ok';
       }
       Object.assign(scanOptions, { onlyWatchIds: ids, maxPages: 1, maxDetails: 0, skipCaptures: true, light: true, quick: true });
@@ -142,7 +149,8 @@ export async function scanOnce({
       if (!eligible.length) {
         onAcquired();
         log('Đang nghỉ sau khi bị Google chặn — chưa quét lại.');
-        await store.appendScanLog({ at: new Date().toISOString(), status: 'cooldown', resumeAt, watched: 0, newAds: 0 });
+        await store.appendScanLog({ ...(presetScanId ? { scanId: presetScanId } : {}), ...(requestId ? { requestId } : {}),
+          at: new Date().toISOString(), status: 'cooldown', resumeAt, watched: 0, newAds: 0 });
         return { status: 'cooldown', resumeAt };
       }
       Object.assign(scanOptions, { onlyWatchIds: eligible, maxPages: 2, maxDetails: 0, light: true });
@@ -162,7 +170,7 @@ export async function scanOnce({
     let client;
     let entry;
     const scannedAt = new Date();
-    let scanId = await store.beginScan?.(scannedAt.toISOString(), scanTarget, requestId);
+    let scanId = presetScanId ?? await store.beginScan?.(scannedAt.toISOString(), scanTarget, requestId);
     const tracker = createProgressTracker({ file: progressPath(root), scanId, requestId });
     if (creativeIds) tracker.handle({ type: 'start', watchIds: [regionsWatchId] });
     if (brandCount) tracker.handle({ type: 'start', watchIds: ['brand-count'] });
@@ -249,6 +257,8 @@ export function scanFromArgs(args, options) {
   const manual = args.includes('--manual');
   const quick = args.includes('--quick');
   const requestId = args.find(arg => arg.startsWith('--request-id='))?.slice('--request-id='.length) || null;
+  const presetArg = Number(args.find(arg => arg.startsWith('--scan-id='))?.slice('--scan-id='.length));
+  options = { ...options, presetScanId: Number.isSafeInteger(presetArg) && presetArg > 0 ? presetArg : null };
   const brandArg = args.find(arg => arg.startsWith('--brand-count='))?.slice('--brand-count='.length);
   if (brandArg != null) {
     const countries = (args.find(arg => arg.startsWith('--countries='))?.slice('--countries='.length) ?? '').split(',').filter(Boolean);
@@ -283,5 +293,20 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (error.code === 'SCAN_COOLDOWN') notify({ resumeAt: error.resumeAt });
     console.error(error.message);
     process.exitCode = 1;
+    // Lượt đã có biên nhận: chốt lỗi bền vững thay vì để "running".
+    const preset = Number(process.argv.find(arg => arg.startsWith('--scan-id='))?.slice('--scan-id='.length));
+    if (Number.isSafeInteger(preset) && preset > 0) {
+      try {
+        const store = createStore(projectRoot);
+        const current = store.getScan(preset);
+        if (current?.status === 'running') {
+          store.appendScanLog({ ...current, scanId: preset, at: current.at ?? new Date().toISOString(),
+            status: error.code === 'SCAN_COOLDOWN' ? 'cooldown' : 'error', error: error.message,
+            errorKind: error instanceof ScanBusyError ? 'busy' : error.code === 'SCAN_COOLDOWN' ? 'cooldown' : (error.kind ?? 'start_failed'),
+            ...(error.resumeAt ? { resumeAt: error.resumeAt } : {}) });
+        }
+        store.close();
+      } catch {}
+    }
   }
 }
