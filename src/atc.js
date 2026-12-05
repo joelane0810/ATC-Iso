@@ -13,6 +13,7 @@ export const RESPONSE_MESSAGES = {
   redirect: 'Google chuyển hướng bất thường',
   html: 'Google trả về trang web thay vì dữ liệu',
   malformed: 'Phản hồi ATC sai dạng (thiếu danh sách mẫu)',
+  session_lost: 'Trình duyệt bị đưa sang trang đăng nhập/đồng ý của Google (mất phiên)',
 };
 
 export class BlockedError extends Error {
@@ -88,8 +89,8 @@ export function parseCreatives(json) {
   // Thiếu trường 1 chỉ hợp lệ khi cả phản hồi rỗng ({}), là cách ATC trả "không có mẫu nào".
   if (json === null || typeof json !== 'object' || Array.isArray(json)) throw new UnexpectedResponseError('malformed');
   const listMissing = !('1' in json);
-  if (listMissing && Object.keys(json).some(key => key !== '2' && key !== '4' && key !== '5')) {
-    throw new UnexpectedResponseError('malformed', 'có dữ liệu nhưng không có danh sách mẫu');
+  if (listMissing && Object.keys(json).length) {
+    throw new UnexpectedResponseError('malformed', 'có dữ liệu (tổng số/trang tiếp) nhưng không có danh sách mẫu');
   }
   if (listMissing && json[2]) throw new UnexpectedResponseError('malformed', 'có trang tiếp nhưng không có danh sách mẫu');
   if (!listMissing && !Array.isArray(json[1])) throw new UnexpectedResponseError('malformed', 'danh sách mẫu sai dạng');
@@ -139,13 +140,16 @@ export function parseSuggestions(json) {
 export function classifyResponse({ status, url = '', text = '', contentType = '' }) {
   if (status === 429) return 'rate_limited';
   if (/^(?:https?:)?\/\/(?:[a-z\d-]+\.)*google\.(?:com|[a-z]{2}|(?:com|co)\.[a-z]{2})\/sorry(?:[/?#]|$)/i.test(url)) return 'captcha';
+  if (/^(?:https?:)?\/\/(?:accounts|consent)\.google\.(?:com|[a-z]{2}|(?:com|co)\.[a-z]{2})(?:[/?#:]|$)/i.test(url)) return 'session_lost';
   if (/^(?:text\/html|application\/xhtml\+xml)(?:[;\s]|$)/i.test(contentType)
     || /^\s*<(?:!doctype\s+html\b|[a-z][a-z\d:-]*(?=[\s/>])|!--)/i.test(text)) return 'html';
   return null;
 }
 
+// Phản hồi bất thường kiểu chặn/trang web (dùng khi tải ảnh). Mất phiên không phải bị chặn.
 export function isBlockedResponse(response) {
-  return classifyResponse(response) !== null;
+  const kind = classifyResponse(response);
+  return kind !== null && kind !== 'session_lost';
 }
 
 export function slugify(str) {
@@ -171,12 +175,15 @@ export function parseCreativeRegions(json) {
   // Phản hồi thật đặt danh sách nơi hiển thị ở json["1"]["17"].
   const list = Array.isArray(json?.[1]?.[17]) ? json[1][17] : json?.[17];
   if (!Array.isArray(list)) return null;
-  return list.flatMap(region => {
+  // Một dòng nước sai dạng thì cả danh sách không đáng tin: coi là chưa lấy được (đếm vào «lỗi»), không lưu dở.
+  const regions = [];
+  for (const region of list) {
     const regionId = Number(region?.[1]);
     const lastShown = calendarDateToIso(region?.[5]);
-    if (!Number.isSafeInteger(regionId) || regionId <= 0 || !lastShown) return [];
-    return [{ regionId, firstShown: calendarDateToIso(region[4]), lastShown }];
-  });
+    if (!Number.isSafeInteger(regionId) || regionId <= 0 || !lastShown) return null;
+    regions.push({ regionId, firstShown: calendarDateToIso(region[4]), lastShown });
+  }
+  return regions;
 }
 
 // ISO 3166-1 numeric to alpha-2, including territories.

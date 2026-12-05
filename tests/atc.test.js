@@ -80,7 +80,7 @@ test('creative detail builds the request and reads calendar dates from the real 
     { regionId: 2840, firstShown: null, lastShown: '2026-11-11T00:00:00.000Z' },
   ]);
   assert.deepEqual([2380, 2840, 2704, 2392, 2276, 2248].map(regionIdToIso), ['IT', 'US', 'VN', 'JP', 'DE', 'AX']);
-  assert.deepEqual(parseCreativeRegions({ 17: [{ 1: 2840, 5: 20260230 }] }), []);
+  assert.equal(parseCreativeRegions({ 17: [{ 1: 2840, 5: 20260230 }] }), null, 'dòng nước sai ngày → chưa lấy được, không lưu dở');
 });
 
 test('creative detail distinguishes omitted countries from a confirmed empty list', async () => {
@@ -96,4 +96,14 @@ test('parseCreativeRegions reads the real nested GetCreativeById shape', async (
     { regionId: 2250, firstShown: '2026-11-21T00:00:00.000Z', lastShown: '2026-11-21T00:00:00.000Z' },
   ]);
   assert.equal(parseCreativeRegions({ "1": { "1": "AR1" } }), null);
+});
+
+test('totals without a list are malformed, and sign-in or consent pages are a lost session, not a block', async () => {
+  const { parseCreatives, classifyResponse, isBlockedResponse, responseError } = await import('../src/atc.js');
+  assert.throws(() => parseCreatives({ 4: '12', 5: '20' }), /không có danh sách mẫu/);
+  assert.deepEqual(parseCreatives({}).ads, []);
+  assert.equal(classifyResponse({ url: 'https://accounts.google.com/ServiceLogin?x' }), 'session_lost');
+  assert.equal(classifyResponse({ url: 'https://consent.google.com/ml?x' }), 'session_lost');
+  assert.equal(isBlockedResponse({ url: 'https://accounts.google.com/x' }), false);
+  assert.equal(responseError('session_lost').name, 'UnexpectedResponseError');
 });

@@ -113,8 +113,12 @@ test('later scan reads up to three extra pages after a page with all known ads',
     previous: ['CRold'], saved: { CRold: { platform: 'search', image: 'images/CRold.png' } },
   });
   const later = await run.scan();
-  assert.equal(later.status, 'ok');
+  // Dừng sớm khi gặp lại mẫu cũ là tiết kiệm, không phải đọc đủ: lượt ghi «thiếu» kèm lý do.
+  assert.equal(later.status, 'partial');
+  assert.match(later.partialReasons.join(' '), /nối tiếp/);
   assert.equal(later.coverage.items[0].stopReason, 'known_ads');
+  assert.equal(later.coverage.items[0].complete, false);
+  assert.ok(later.coverage.items[0].finishedAt);
   assert.equal(later.newAds, 2);
   assert.equal(run.requests.length, 5);
   assert.deepEqual(run.captures, ['CRnew', 'CRlater']);
@@ -443,4 +447,11 @@ test('a country lookup that throws a normal error is counted, not fatal', async 
   const result = await runScan({ store, client, now, log: () => {}, maxDetails: 5, waitForCapture: async () => {} });
   assert.equal(result.status, 'partial');
   assert.deepEqual(result.regions, { attempted: 1, ok: 0, failed: 1 });
+});
+
+test('an empty first page is asked again before it is believed', async () => {
+  const run = setup((req, n) => n === 1 ? { ads: [], nextToken: null, listMissing: true } : page(['CRback'], null));
+  const result = await run.scan();
+  assert.equal(run.requests.length, 2);
+  assert.equal(result.newAds, 1);
 });

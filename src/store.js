@@ -615,10 +615,11 @@ export function createStore(root, options) {
         WHERE wc.watch_id = ? AND wc.platform = 'search'`;
       const totals = get(`SELECT count(*) AS ads, count(checkedAt) AS checked FROM (${linked})`, pid, watchId);
       const stored = all(`SELECT r.region_id AS regionId, count(DISTINCT l.advertiserId) AS advertisers, count(DISTINCT l.id) AS ads,
-          max(r.last_shown) AS lastShown
+          max(r.last_shown) AS lastShown, max(l.checkedAt) AS readAt
         FROM (${linked}) l JOIN creative_regions r ON r.creative_id = l.id
         GROUP BY r.region_id ORDER BY advertisers DESC, ads DESC`, pid, watchId)
-        .map(row => ({ ...row, iso: regionIdToIso(row.regionId) }));
+        .map(row => ({ ...row, iso: regionIdToIso(row.regionId), source: 'atc_creative_regions' }));
+      for (const row of live) row.source = 'atc_search_region_filter';
       return { watchId, live, stored, storedCoverage: { ads: totals.ads, withCountries: totals.checked } };
     },
     // Tên miền đã biết trong kho (đọc ATC trước đó, OCR, ảnh chụp) cho các mẫu — dùng khi ATC không trả tên miền.
