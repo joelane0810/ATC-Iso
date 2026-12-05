@@ -68,15 +68,17 @@ test('--watch scans only its target and uses two pages without details during co
     },
     sync: async () => ({ pushed: false }), log: () => {},
   };
-  assert.equal(await scanFromArgs([`--watch=${target.id}`], options), 'ok');
+  // Chạm giới hạn 5 trang mà Google còn trang sau: chạy xong nhưng "chưa đủ".
+  assert.equal(await scanFromArgs([`--watch=${target.id}`], options), 'partial');
   assert.deepEqual(requests, Array(5).fill('target.com'));
+  assert.equal(store.getScanLog().at(-1).coverage.items[0].stopReason, 'page_limit');
   assert.equal(store.getScanLog().at(-1).light, undefined);
   requests.length = 0;
   inCooldown = true;
   const blockedAt = new Date();
   store.appendScanLog({ at: blockedAt.toISOString(), status: 'blocked' });
   const resumeAt = new Date(+blockedAt + 6 * 3_600_000).toISOString();
-  assert.equal(await scanFromArgs([`--watch=${target.id}`], options), 'ok');
+  assert.equal(await scanFromArgs([`--watch=${target.id}`], options), 'partial');
   assert.deepEqual(requests, ['target.com', 'target.com']);
   assert.equal(store.getScanLog().at(-1).light, true);
   assert.equal(store.getLastScan().resumeAt, resumeAt);

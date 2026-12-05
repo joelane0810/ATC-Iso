@@ -403,3 +403,40 @@ test('region requests use the scan lock and require a creative from the profile'
   assert.equal(launched, 1);
   assert.deepEqual(automaticRequests, [true, false]);
 });
+
+test('versioned API: meta, idempotent scan start with a request id, and scan lookup', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'atc-api-v1-'));
+  const store = createStore(root);
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  const triggered = [];
+  const request = await startRequest(t, {
+    store, port: 0, isScanning: () => false, idempotencyFile: join(root, 'idem.json'),
+    triggerScan: async (acquired, watchId, creativeIds, options) => {
+      triggered.push(options.requestId);
+      const id = store.beginScan(new Date().toISOString(), null, options.requestId);
+      store.appendScanLog({ scanId: id, at: new Date().toISOString(), status: 'partial', watched: 1, newAds: 0,
+        requestId: options.requestId, partialReasons: ['1 mục quét chưa đủ'],
+        coverage: { watches: 1, complete: 0, items: [{ watchId: 'w', stopReason: 'page_limit', complete: false }] } });
+      acquired();
+    },
+  });
+  const meta = await request('/api/v1/meta');
+  assert.equal(meta.headers.get('x-api-version'), '1');
+  assert.equal((await meta.json()).apiVersion, 1);
+  const headers = { 'content-type': 'application/json', 'idempotency-key': 'loomline-scan-0001' };
+  const first = await request('/api/v1/scan', { method: 'POST', headers, body: '{}' });
+  assert.equal(first.status, 202);
+  assert.equal((await first.json()).requestId, 'loomline-scan-0001');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const again = await request('/api/v1/scan', { method: 'POST', headers, body: '{}' });
+  assert.equal(again.status, 202);
+  assert.equal(again.headers.get('idempotent-replay'), 'true');
+  assert.deepEqual(triggered, ['loomline-scan-0001']);
+  const clash = await request('/api/v1/scan', { method: 'POST', headers, body: '{"watchId":"x"}' });
+  assert.equal(clash.status, 422);
+  const found = await (await request('/api/v1/scans?requestId=loomline-scan-0001')).json();
+  assert.equal(found.status, 'partial');
+  assert.equal(found.coverage.items[0].stopReason, 'page_limit');
+  assert.equal((await (await request(`/api/v1/scans/${found.scanId}`)).json()).requestId, 'loomline-scan-0001');
+  assert.equal((await request('/api/v1/scans?requestId=khong-co')).status, 404);
+});

@@ -16,12 +16,14 @@ const scanScript = fileURLToPath(new URL('./scan.js', import.meta.url));
 
 let afterScan = () => {};
 
-function triggerScan(acquired, watchId, creativeIds, { automatic = false, probe = false, quick = false } = {}) {
+function triggerScan(acquired, watchId, creativeIds, { automatic = false, probe = false, quick = false, requestId = null, brandCount = null } = {}) {
   return new Promise((resolve, reject) => {
-    const args = creativeIds ? [`--regions=${creativeIds.join(',')}`] : watchId ? [`--watch=${watchId}`] : [];
+    const args = brandCount ? [`--brand-count=${brandCount.watchId}`, `--countries=${brandCount.countries.join(',')}`]
+      : creativeIds ? [`--regions=${creativeIds.join(',')}`] : watchId ? [`--watch=${watchId}`] : [];
     if (!automatic && !probe) args.push('--manual');
     if (probe) args.push('--probe');
     if (quick) args.push('--quick');
+    if (requestId && /^[\w.:-]{1,128}$/.test(requestId)) args.push(`--request-id=${requestId}`);
     const child = fork(scanScript, args, { cwd: root, stdio: ['inherit', 'inherit', 'inherit', 'ipc'] });
     let busy = false;
     child.once('message', state => {
@@ -36,7 +38,7 @@ function triggerScan(acquired, watchId, creativeIds, { automatic = false, probe 
     });
     child.once('error', reject);
     child.once('close', (code) => {
-      afterScan(!creativeIds);
+      afterScan(!creativeIds && !brandCount);
       if (code === 0) resolve();
       else if (!busy) reject(new Error('Tiến trình quét kết thúc bất thường.'));
     });
@@ -59,6 +61,7 @@ const server = await startServer({
   readScanProgress: () => readProgress(root),
   imagingStatus: () => ({ ...backfillSnapshots.progress, queue: store.snapshotQueue(20) }),
   backupStatus: () => readBackupStatus(root),
+  idempotencyFile: join(root, 'data', 'idempotency.json'),
   runBackupNow: () => runDailyBackup({ force: true }),
 });
 access.start({ root, port: server.address().port, log: message => console.error(message) });
@@ -124,7 +127,7 @@ const probeTimer = setInterval(async () => {
     if (await isScanning()) return;
     const log = (await store.getScanLog?.()) ?? [];
     // Lượt chặn gần nhất mà sau đó chưa có lượt quét đầy đủ nào qua được (bỏ qua lượt nhẹ/nghỉ).
-    const last = [...log].reverse().find(entry => entry.status === 'blocked' || (entry.status === 'ok' && !entry.light));
+    const last = [...log].reverse().find(entry => entry.status === 'blocked' || ((entry.status === 'ok' || entry.status === 'partial') && !entry.light));
     if (last?.status !== 'blocked') return;
     const resume = last.resumeAt ? Date.parse(last.resumeAt) : Date.parse(last.at) + 6 * 3600_000;
     if (Date.now() < resume) return;

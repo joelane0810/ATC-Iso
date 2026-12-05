@@ -31,6 +31,9 @@ export async function runScan({
   const scannedAt = now();
   const result = { status: 'ok', watched: 0, newAds: 0 };
   const changes = [];
+  // Độ phủ từng mục: dừng vì đâu, đủ hay thiếu — để "ổn" chỉ có nghĩa là đủ.
+  const coverage = [];
+  const regionStats = { attempted: 0, ok: 0, failed: 0 };
   const runningSince = scannedAt.getTime() - RUNNING_WINDOW;
 
   const attemptedDetails = new Set();
@@ -82,19 +85,25 @@ export async function runScan({
       let pageToken = null;
       let pages = 0;
       let refreshThrough = null;
+      let stopReason = null;
+      let invalid = 0;
+      let emptyFirstPage = false;
 
       do {
         if (store.isWatchActive && !store.isWatchActive(watch.id)) continue watchesLoop;
         const request = buildSearchCreativesReq({ watch, pageToken });
         const response = await client.rpc('SearchService/SearchCreatives', request);
-        const { ads: pageAds, nextToken, extra } = parseCreatives(response);
+        const { ads: pageAds, nextToken, extra, listMissing, invalid: badEntries } = parseCreatives(response);
         pages++;
+        invalid += badEntries ?? 0;
+        if (pages === 1 && listMissing) emptyFirstPage = true;
         // Đếm nhanh: chỉ 1 trang. Nhà QC nhiều ads (còn trang sau) thì chỉ ghi số đếm, không lưu dữ liệu dở dang.
         if (quick && nextToken) {
           const running = pageAds.filter(ad => Date.parse(ad.lastShown) >= runningSince).length;
           await store.setQuickCount?.(watch.id, { at: scannedAt.toISOString(), running, sampled: pageAds.length,
             more: true, total: totalFromExtra(extra), raw: extra });
           log(`Đếm nhanh ${watch.label || watch.value}: ${running}+ ads đang chạy (còn trang sau)`);
+          coverage.push({ watchId: watch.id, pages, pageLimit: 1, ads: pageAds.length, stopReason: 'quick_count', complete: false, saved: false });
           result.watched++;
           report({ type: 'saved', watchId: watch.id, ads: pageAds.length, newAds: 0 });
           continue watchesLoop;
@@ -113,23 +122,41 @@ export async function runScan({
 
         log(`Đang quét ${watch.label || watch.value}: trang ${pages}, ${ads.size} mẫu`);
         report({ type: 'page', watchId: watch.id, page: pages, maxPages: pageLimit, ads: ads.size });
-        if (pages >= pageLimit) break;
+        if (!nextToken) { stopReason = 'end'; break; }
+        if (pages >= pageLimit) { stopReason = 'page_limit'; break; }
         if (previous && !hasUnconfirmedAds && refreshThrough == null) refreshThrough = pages + 3;
-        if (pages === refreshThrough) break;
-        if (!nextToken || tokens.has(nextToken)) break;
+        if (pages === refreshThrough) { stopReason = 'known_ads'; break; }
+        if (tokens.has(nextToken)) { stopReason = 'repeat_token'; break; }
         tokens.add(nextToken);
         pageToken = nextToken;
       } while (pageToken);
 
       if (store.isWatchActive && !store.isWatchActive(watch.id)) continue;
+      stopReason ??= 'end';
+      // Đủ: hết trang, hoặc đã gặp lại toàn mẫu cũ (quét nối tiếp). Thiếu: chạm giới hạn trang, mã trang lặp,
+      // mẫu sai dạng. Phản hồi rỗng trong khi trước đó còn ads đang chạy là đáng ngờ: không lưu, không báo tắt.
+      const suspectEmpty = emptyFirstPage && previouslyRunning.length > 0;
+      const complete = !suspectEmpty && invalid === 0 && (stopReason === 'end' || stopReason === 'known_ads');
+      coverage.push({ watchId: watch.id, pages, pageLimit, ads: ads.size, stopReason: suspectEmpty ? 'empty_response' : stopReason,
+        complete, saved: !suspectEmpty, ...(invalid ? { invalidEntries: invalid } : {}) });
+      if (suspectEmpty) {
+        log(`${watch.label || watch.value}: ATC trả về rỗng trong khi trước đó còn ${previouslyRunning.length} ads đang chạy — giữ nguyên dữ liệu cũ`);
+        report({ type: 'saved', watchId: watch.id, ads: 0, newAds: 0 });
+        continue;
+      }
 
       // A blocked page must leave this watch's existing data intact.
       // Keep the preview URL for the web interface and older image records.
       const { file, newIds } = await store.mergeAds(watch, [...ads.values()].map(ad => ({
         ...ad,
-        domain: ad.domain?.trim() ? ad.domain : watch.type === 'domain' ? watch.value : null,
+        // Không tự điền tên miền đang tìm khi ATC không ghi tên miền cho mẫu (mẫu có thể của trang khác).
+        domain: ad.domain?.trim() ? ad.domain : null,
         previewUrl: ad.previewUrl ?? ad.imageUrl ?? previous?.ads[ad.creativeId]?.previewUrl ?? null,
       })), scannedAt, scanId);
+      if (watch.type === 'domain') {
+        const withoutDomain = [...ads.values()].filter(ad => !ad.domain?.trim()).map(ad => ad.creativeId);
+        if (withoutDomain.length) await store.clearInferredDomains?.(watch.value, withoutDomain);
+      }
       result.watched++;
       result.newAds += newIds.length;
       report({ type: 'saved', watchId: watch.id, ads: ads.size, newAds: newIds.length });
@@ -140,7 +167,9 @@ export async function runScan({
         label: file.watch?.label ?? watch.label,
         kind: watch.kind ?? 'competitor',
         newIds,
-        stoppedIds: previouslyRunning.filter(id => Date.parse(file.ads[id].lastShown) < runningSince),
+        // Quét chưa đủ thì không kết luận mẫu nào đã tắt.
+        stoppedIds: complete ? previouslyRunning.filter(id => Date.parse(file.ads[id].lastShown) < runningSince) : [],
+        stopReason, complete,
         running: searchAds.filter(ad => Date.parse(ad.lastShown) >= runningSince).length,
         total: searchAds.length,
       });
@@ -157,8 +186,16 @@ export async function runScan({
           const { advertiserId, creativeId } = creative;
           if (regionFailures >= 3) break;
           if (store.isWatchActive && !store.isWatchActive(watch.id)) continue watchesLoop;
-          const regions = await client.lookupRegions({ advertiserId, creativeId });
+          regionStats.attempted++;
+          let regions = null;
+          try {
+            regions = await client.lookupRegions({ advertiserId, creativeId });
+          } catch (error) {
+            if (error instanceof BlockedError || error?.name === 'UnexpectedResponseError') throw error;
+            log(`Quốc gia ${creativeId}: lỗi ${error.message}`);
+          }
           regionFailures = regions === null ? regionFailures + 1 : 0;
+          regionStats[regions === null ? 'failed' : 'ok']++;
           log(`Quốc gia ${creativeId}: ${regions === null ? 'chưa lấy được' : regions.length + ' nước'}`);
           await store.setCreativeRegions(creative.creativeId, regions, scannedAt);
           report({ type: 'regions', watchId: watch.id, done: ++regionDone, total: regionList.length });
@@ -222,6 +259,7 @@ export async function runScan({
     currentWatchId = null;
     result.status = error instanceof BlockedError ? 'blocked' : 'error';
     result.error = error instanceof Error ? error.message : String(error);
+    if (error?.kind) result.errorKind = error.kind;
     log(result.error);
   } finally {
     try {
@@ -231,6 +269,19 @@ export async function runScan({
     }
   }
 
+  // Không đủ thì không phải "ổn": ghi rõ lý do và độ phủ.
+  const incomplete = coverage.filter(item => !item.complete && item.stopReason !== 'quick_count');
+  if (result.status === 'ok') {
+    const reasons = [];
+    if (incomplete.length) reasons.push(`${incomplete.length} mục quét chưa đủ`);
+    if (regionStats.failed) reasons.push(`${regionStats.failed}/${regionStats.attempted} mẫu chưa lấy được quốc gia`);
+    if (reasons.length) {
+      result.status = 'partial';
+      result.partialReasons = reasons;
+    }
+  }
+  result.coverage = { watches: coverage.length, complete: coverage.filter(item => item.complete).length, items: coverage };
+  if (regionStats.attempted) result.regions = regionStats;
   // The logging callback finalizes the same scan row that owns the watch snapshots.
   await record({ at: scannedAt.toISOString(), ...result, changes, ...(scanId == null ? {} : { scanId }) });
   return result;

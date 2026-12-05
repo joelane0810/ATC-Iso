@@ -69,7 +69,7 @@ function setup(respond, { watches = [first], previous = [], capture, saved = {},
   const waitForCapture = async ms => { waits.push(ms); };
   return {
     scan: (extra = {}) => runScan({ store, client, now, log: () => {}, waitForCapture, maxDetails: 60, ...extra }),
-    files, logs, requests, captures, images, waits,
+    files, logs, requests, captures, images, waits, store, client,
   };
 }
 
@@ -80,7 +80,7 @@ const page = (ids, nextToken) => ({
   nextToken,
 });
 
-test('scan fills missing domains only for domain watches and skips script-only previews', async () => {
+test('scan never fills a missing domain with the searched domain and skips script-only previews', async () => {
   const advertiser = { id: 'advertiser', type: 'advertiser', value: 'AR1' };
   const run = setup(() => ({
     ads: [
@@ -89,7 +89,7 @@ test('scan fills missing domains only for domain watches and skips script-only p
     ],
   }), { watches: [first, advertiser] });
   assert.equal((await run.scan()).status, 'ok');
-  assert.equal(run.files.get(first.id).ads.CR1.domain, first.value);
+  assert.equal(run.files.get(first.id).ads.CR1.domain, null);
   assert.equal(run.files.get(first.id).ads.CR2.domain, 'reported.example');
   assert.equal(run.files.get(advertiser.id).ads.CR1.domain, null);
   assert.deepEqual(run.captures, []);
@@ -97,18 +97,25 @@ test('scan fills missing domains only for domain watches and skips script-only p
 
 test('first scan stops after five pages', async () => {
   const run = setup((req, n) => page(['CR' + n], String(n)));
-  assert.deepEqual(await run.scan(), { status: 'ok', watched: 1, newAds: 5 });
+  const firstResult = await run.scan();
+  assert.equal(firstResult.status, 'partial');
+  assert.deepEqual(firstResult.partialReasons, ['1 mục quét chưa đủ']);
+  assert.equal(firstResult.coverage.items[0].stopReason, 'page_limit');
+  assert.equal(firstResult.newAds, 5);
   assert.deepEqual(run.requests.map(req => req.pageToken), [null, '1', '2', '3', '4']);
   assert.equal(run.captures.length, 5);
   assert.deepEqual(run.images[0], [first.id, 'CR1', 'images/CR1.png']);
-  assert.equal(run.logs[0].status, 'ok');
+  assert.equal(run.logs[0].status, 'partial');
 });
 
 test('later scan reads up to three extra pages after a page with all known ads', async () => {
   const run = setup((req, n) => page(n === 1 ? ['CRnew', 'CRold'] : n === 4 ? ['CRlater'] : ['CRold'], String(n)), {
     previous: ['CRold'], saved: { CRold: { platform: 'search', image: 'images/CRold.png' } },
   });
-  assert.deepEqual(await run.scan(), { status: 'ok', watched: 1, newAds: 2 });
+  const later = await run.scan();
+  assert.equal(later.status, 'ok');
+  assert.equal(later.coverage.items[0].stopReason, 'known_ads');
+  assert.equal(later.newAds, 2);
   assert.equal(run.requests.length, 5);
   assert.deepEqual(run.captures, ['CRnew', 'CRlater']);
 });
@@ -196,7 +203,8 @@ test('two processes contend for a stale lock and only one acquires it', { timeou
 test('capture attempts share a limit of 40 and a capture interval across watches', async () => {
   const ids = Array.from({ length: 30 }, (_, i) => 'CR' + i);
   const run = setup(() => page(ids, null), { watches: [first, second], capture: () => null });
-  assert.deepEqual(await run.scan(), { status: 'ok', watched: 2, newAds: 60 });
+  const result = await run.scan();
+  assert.deepEqual([result.status, result.watched, result.newAds, result.coverage.complete], ['ok', 2, 60, 2]);
   assert.deepEqual(run.captures, [...ids, ...ids.slice(0, 10)]);
   assert.equal(run.waits.length, 39);
   assert.ok(run.waits.every(ms => ms > 0 && ms <= 1500));
@@ -239,7 +247,7 @@ test('scan continues past unconfirmed ads and records search changes at the two-
   assert.deepEqual(run.requests.map(req => req.pageToken), [null, 'next']);
   assert.deepEqual(run.logs[0].changes, [{
     watchId: watch.id, label: watch.label, kind: 'project',
-    newIds: ['new'], stoppedIds: ['newlyStopped'], running: 2, total: 5,
+    newIds: ['new'], stoppedIds: ['newlyStopped'], running: 2, total: 5, stopReason: 'end', complete: true,
   }]);
 });
 
@@ -343,7 +351,8 @@ test('a missing country response is retried next scan while a confirmed empty re
   for (; date <= 25; date++) {
     if (date === 23) client.lookupRegions = lookupRegions;
     const result = await runScan({ store, client, now: () => new Date(`2026-11-${date}T02:00:00Z`), log: () => {} });
-    assert.equal(result.status, 'ok');
+    // Lần đầu lấy quốc gia không được (null) thì lượt quét là "chưa đủ", không phải "ổn".
+    assert.equal(result.status, date === 23 ? 'partial' : 'ok');
   }
   assert.equal(detailCalls, 2);
 });
@@ -411,4 +420,27 @@ test('quick count reads one page: small advertiser is saved, big one only gets a
   assert.equal(files.has('big'), false);
   assert.deepEqual(counts.map(([id, { running, sampled, more, total }]) => [id, running, sampled, more, total]),
     [['big', 1, 2, true, 57]]);
+});
+
+test('an empty answer while ads were running keeps old data and makes the scan partial', async () => {
+  const run = setup(() => ({ ads: [], listMissing: true }), {
+    previous: ['CRold'], saved: { CRold: { platform: 'search', lastShown: '2026-11-21T02:00:00Z' } },
+    previousAt: '2026-11-21T02:00:00Z',
+  });
+  const result = await run.scan();
+  assert.equal(result.status, 'partial');
+  assert.equal(result.coverage.items[0].stopReason, 'empty_response');
+  assert.equal(result.coverage.items[0].saved, false);
+  assert.deepEqual(run.logs[0].changes, []);
+  assert.deepEqual(Object.keys(run.files.get(first.id).ads), ['CRold']);
+});
+
+test('a country lookup that throws a normal error is counted, not fatal', async () => {
+  const run = setup(() => page(['CR1'], null));
+  const store = { ...run.store, creativesNeedingRegions: async () => [{ creativeId: 'CR1', advertiserId: 'AR1' }],
+    setCreativeRegions: () => {} };
+  const client = { ...run.client, lookupRegions: async () => { throw new Error('Hết thời gian'); } };
+  const result = await runScan({ store, client, now, log: () => {}, maxDetails: 5, waitForCapture: async () => {} });
+  assert.equal(result.status, 'partial');
+  assert.deepEqual(result.regions, { attempted: 1, ok: 0, failed: 1 });
 });

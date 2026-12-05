@@ -6,8 +6,10 @@ export function progressPath(root) {
   return join(root, 'data', 'scan-progress.json');
 }
 
-export function createProgressTracker({ file, now = () => new Date(), write = writeAtomic } = {}) {
-  const state = { startedAt: now().toISOString(), finishedAt: null, order: [], watches: {} };
+export function createProgressTracker({ file, now = () => new Date(), write = writeAtomic, scanId = null, requestId = null } = {}) {
+  // Tiến độ được giữ lại sau khi xong (tới lượt quét sau), kèm số lượt, mã yêu cầu và kết quả,
+  // để bên ngoài xác nhận được lượt đã xong và đủ hay chưa.
+  const state = { scanId, requestId, startedAt: now().toISOString(), finishedAt: null, status: 'running', order: [], watches: {} };
   const save = () => { try { write(file, state); } catch {} };
   const entry = id => (state.watches[id] ??= { state: 'queued' });
   return {
@@ -39,8 +41,13 @@ export function createProgressTracker({ file, now = () => new Date(), write = wr
       }
       save();
     },
-    finish() {
+    finish(entry = null) {
       state.finishedAt = now().toISOString();
+      state.status = entry?.status ?? (Object.values(state.watches).some(item => item.state === 'blocked') ? 'blocked'
+        : Object.values(state.watches).some(item => item.state === 'error') ? 'error' : 'ok');
+      if (entry?.partialReasons) state.partialReasons = entry.partialReasons;
+      if (entry?.coverage) state.coverage = { watches: entry.coverage.watches, complete: entry.coverage.complete };
+      if (entry?.errorKind) state.errorKind = entry.errorKind;
       for (const id of state.order) if (state.watches[id]?.state === 'queued') state.watches[id].state = 'skipped';
       save();
     },

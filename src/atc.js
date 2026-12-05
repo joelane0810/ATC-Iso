@@ -2,11 +2,38 @@ const ATC = 'https://adstransparency.google.com';
 
 export const RPC_BASE = `${ATC}/anji/_/rpc`;
 
+// Phân loại phản hồi bất thường của Google, không gộp chung thành "bị chặn":
+// - rate_limited (429) và captcha (trang /sorry, reCAPTCHA): CHẶN thật → nghỉ 6 tiếng.
+// - redirect (chuyển hướng lạ), html (trả trang web thay vì dữ liệu), malformed (dữ liệu sai dạng):
+//   LỖI phản hồi → dừng lượt, ghi rõ loại, không tính là bị chặn.
+export const BLOCK_KINDS = ['rate_limited', 'captcha'];
+export const RESPONSE_MESSAGES = {
+  rate_limited: 'Google giới hạn tần suất (429)',
+  captcha: 'Google bắt xác minh (trang captcha)',
+  redirect: 'Google chuyển hướng bất thường',
+  html: 'Google trả về trang web thay vì dữ liệu',
+  malformed: 'Phản hồi ATC sai dạng (thiếu danh sách mẫu)',
+};
+
 export class BlockedError extends Error {
-  constructor(message = 'Bị chặn') {
+  constructor(message = 'Bị chặn', kind = 'captcha') {
     super(message);
     this.name = 'BlockedError';
+    this.kind = kind;
   }
+}
+
+export class UnexpectedResponseError extends Error {
+  constructor(kind, detail = '') {
+    super((RESPONSE_MESSAGES[kind] ?? 'Phản hồi bất thường') + (detail ? ` — ${detail}` : ''));
+    this.name = 'UnexpectedResponseError';
+    this.kind = kind;
+  }
+}
+
+// Ném đúng loại lỗi theo loại phản hồi.
+export function responseError(kind) {
+  return BLOCK_KINDS.includes(kind) ? new BlockedError(RESPONSE_MESSAGES[kind], kind) : new UnexpectedResponseError(kind);
 }
 
 function parseUrl(input) {
@@ -57,7 +84,21 @@ function timestampToIso(seconds) {
 
 export function parseCreatives(json) {
   const formats = { 1: 'text', 2: 'image', 3: 'video' };
-  const ads = (json?.[1] ?? []).map((creative) => {
+  // Phản hồi phải là một đối tượng; có trường 1 thì trường 1 phải là danh sách.
+  // Thiếu trường 1 chỉ hợp lệ khi cả phản hồi rỗng ({}), là cách ATC trả "không có mẫu nào".
+  if (json === null || typeof json !== 'object' || Array.isArray(json)) throw new UnexpectedResponseError('malformed');
+  const listMissing = !('1' in json);
+  if (listMissing && Object.keys(json).some(key => key !== '2' && key !== '4' && key !== '5')) {
+    throw new UnexpectedResponseError('malformed', 'có dữ liệu nhưng không có danh sách mẫu');
+  }
+  if (listMissing && json[2]) throw new UnexpectedResponseError('malformed', 'có trang tiếp nhưng không có danh sách mẫu');
+  if (!listMissing && !Array.isArray(json[1])) throw new UnexpectedResponseError('malformed', 'danh sách mẫu sai dạng');
+  let invalid = 0;
+  const ads = (json[1] ?? []).filter((creative) => {
+    const ok = creative !== null && typeof creative === 'object' && typeof creative[1] === 'string' && typeof creative[2] === 'string';
+    if (!ok) invalid++;
+    return ok;
+  }).map((creative) => {
     const advertiserId = creative[1];
     const creativeId = creative[2];
     const previewHtml = creative[3]?.[3]?.[2];
@@ -80,7 +121,7 @@ export function parseCreatives(json) {
   for (const [key, value] of Object.entries(json ?? {})) {
     if (key !== '1' && key !== '2' && (typeof value !== 'object' || value === null)) extra[key] = value;
   }
-  return { ads, nextToken: json?.[2] || null, extra };
+  return { ads, nextToken: json[2] || null, extra, listMissing, invalid };
 }
 
 export function parseSuggestions(json) {
@@ -95,11 +136,16 @@ export function parseSuggestions(json) {
   return suggestions;
 }
 
-export function isBlockedResponse({ status, url = '', text = '', contentType = '' }) {
-  return status === 429
-    || /^(?:https?:)?\/\/(?:[a-z\d-]+\.)*google\.(?:com|[a-z]{2}|(?:com|co)\.[a-z]{2})\/sorry(?:[/?#]|$)/i.test(url)
-    || /^(?:text\/html|application\/xhtml\+xml)(?:[;\s]|$)/i.test(contentType)
-    || /^\s*<(?:!doctype\s+html\b|[a-z][a-z\d:-]*(?=[\s/>])|!--)/i.test(text);
+export function classifyResponse({ status, url = '', text = '', contentType = '' }) {
+  if (status === 429) return 'rate_limited';
+  if (/^(?:https?:)?\/\/(?:[a-z\d-]+\.)*google\.(?:com|[a-z]{2}|(?:com|co)\.[a-z]{2})\/sorry(?:[/?#]|$)/i.test(url)) return 'captcha';
+  if (/^(?:text\/html|application\/xhtml\+xml)(?:[;\s]|$)/i.test(contentType)
+    || /^\s*<(?:!doctype\s+html\b|[a-z][a-z\d:-]*(?=[\s/>])|!--)/i.test(text)) return 'html';
+  return null;
+}
+
+export function isBlockedResponse(response) {
+  return classifyResponse(response) !== null;
 }
 
 export function slugify(str) {
@@ -163,6 +209,12 @@ const countryCodes = new Map(`
 
 export function countryIsoCodes() {
   return [...countryCodes.values()];
+}
+
+export function isoToRegionId(iso) {
+  const code = String(iso ?? '').toUpperCase();
+  for (const [regionId, value] of countryCodes) if (value === code) return regionId;
+  return null;
 }
 
 export function regionIdToIso(regionId) {

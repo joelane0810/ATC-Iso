@@ -55,12 +55,19 @@ export function createStore(root, options) {
     if (!hasSnapshotOcrColumn()) transaction(() => {
       if (!hasSnapshotOcrColumn()) run('ALTER TABLE creatives ADD COLUMN domain_snapshot_ocr_at TEXT');
     });
+    // Đếm nhà quảng cáo theo từ khoá thương hiệu (mục dự án) × nước, đọc thẳng ATC có lọc nước.
+    run(`CREATE TABLE IF NOT EXISTS brand_counts (
+      watch_id TEXT NOT NULL, region_id INTEGER NOT NULL, at TEXT NOT NULL, advertisers INTEGER NOT NULL,
+      ads INTEGER NOT NULL, running INTEGER NOT NULL, pages INTEGER NOT NULL, complete INTEGER NOT NULL,
+      total INTEGER, total_max INTEGER, advertiser_ids TEXT NOT NULL, request_id TEXT,
+      PRIMARY KEY (watch_id, region_id))`);
     // Đếm nhanh: số ads Search đang chạy lấy từ 1 trang kết quả, không đi vào chi tiết.
     run(`CREATE TABLE IF NOT EXISTS quick_counts (
       watch_id TEXT PRIMARY KEY, at TEXT NOT NULL, running INTEGER NOT NULL, sampled INTEGER NOT NULL,
       more INTEGER NOT NULL, total INTEGER, raw TEXT)`);
   }
   const hasQuickCounts = () => Boolean(get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quick_counts'"));
+  const hasTable = name => Boolean(get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", name));
   const now = options?.now ?? (() => new Date());
   function requireProfile(pid) {
     if (!get('SELECT 1 FROM profiles WHERE id = ?', pathId(pid))) throw notFound('Không tìm thấy hồ sơ.');
@@ -421,8 +428,20 @@ export function createStore(root, options) {
       transaction(() => run(`UPDATE creatives SET image = ? WHERE id = ? AND EXISTS (
         SELECT 1 FROM watch_creatives WHERE watch_id = ? AND creative_id = ?)`, relPath, cr, pathId(wid), cr));
     },
-    beginScan(at, watchId = null) {
-      return transaction(() => saveScan({ at, status: 'running', watchId }));
+    beginScan(at, watchId = null, requestId = null) {
+      return transaction(() => saveScan({ at, status: 'running', watchId, ...(requestId ? { requestId } : {}) }));
+    },
+    // Tra một lượt quét cho bên ngoài: trạng thái, lý do chưa đủ, độ phủ, loại lỗi.
+    getScan(id) {
+      const row = get('SELECT id, at, status, error, entry FROM scans WHERE id = ?', id);
+      return row ? { scanId: row.id, ...JSON.parse(row.entry), status: row.status, error: row.error ?? undefined } : null;
+    },
+    findScanByRequest(requestId) {
+      const row = get(`SELECT id FROM scans WHERE json_extract(entry, '$.requestId') = ? ORDER BY id DESC LIMIT 1`, requestId);
+      return row ? this.getScan(row.id) : null;
+    },
+    listScans(limit = 20) {
+      return all('SELECT id FROM scans ORDER BY id DESC LIMIT ?', limit).map(row => this.getScan(row.id));
     },
     appendScanLog(entry) {
       return transaction(() => {
@@ -524,6 +543,46 @@ export function createStore(root, options) {
         entry.profiles.push({ id: row.profileId, name: row.profileName });
       }
       return result;
+    },
+    // ATC không ghi tên miền cho các mẫu này: bỏ tên miền cũ nếu nó chỉ là tên miền đang tìm được tự điền vào
+    // (không đến từ ATC, không đọc từ ảnh hay tệp xem trước). Các cách đọc tên miền khác sẽ điền lại nếu có.
+    clearInferredDomains(searchedDomain, creativeIds) {
+      if (!creativeIds.length) return 0;
+      return transaction(() => run(`UPDATE creatives SET domain = NULL, domain_ocr_attempted_at = NULL,
+          domain_snapshot_ocr_at = NULL
+        WHERE domain = ? AND domain_source IS NULL AND id IN (${creativeIds.map(() => '?').join(', ')})`,
+      searchedDomain, ...creativeIds).changes);
+    },
+    setBrandCount(watchId, regionId, { at, advertiserIds, ads, running, pages, complete, total = null, totalMax = null, requestId = null }) {
+      transaction(() => run(`INSERT INTO brand_counts
+          (watch_id, region_id, at, advertisers, ads, running, pages, complete, total, total_max, advertiser_ids, request_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(watch_id, region_id) DO UPDATE SET at = excluded.at, advertisers = excluded.advertisers, ads = excluded.ads,
+          running = excluded.running, pages = excluded.pages, complete = excluded.complete, total = excluded.total,
+          total_max = excluded.total_max, advertiser_ids = excluded.advertiser_ids, request_id = excluded.request_id`,
+      watchId, regionId, at, advertiserIds.length, ads, running, pages, complete ? 1 : 0, total, totalMax,
+      JSON.stringify(advertiserIds), requestId));
+    },
+    // Số nhà quảng cáo theo nước cho một mục dự án, hai nguồn:
+    // - "live": đọc ATC có lọc nước (nút đếm theo nước), kèm đủ hay chưa;
+    // - "stored": từ dữ liệu quốc gia đã lấy của từng mẫu, kèm độ phủ (bao nhiêu mẫu đã có quốc gia).
+    brandCountries(pid, watchId) {
+      const live = hasTable('brand_counts') ? all(`SELECT region_id AS regionId, at, advertisers, ads, running, pages, complete,
+          total, total_max AS totalMax, advertiser_ids AS advertiserIds, request_id AS requestId
+        FROM brand_counts WHERE watch_id = ? ORDER BY advertisers DESC`, watchId).map(row => ({
+        ...row, iso: regionIdToIso(row.regionId), complete: Boolean(row.complete), advertiserIds: JSON.parse(row.advertiserIds),
+      })) : [];
+      const linked = `SELECT wc.creative_id AS id, c.advertiser_id AS advertiserId, c.regions_checked_at AS checkedAt
+        FROM watch_creatives wc JOIN creatives c ON c.id = wc.creative_id
+        JOIN profile_watches p ON p.watch_id = wc.watch_id AND p.profile_id = ? AND p.deleted_at IS NULL
+        WHERE wc.watch_id = ? AND wc.platform = 'search'`;
+      const totals = get(`SELECT count(*) AS ads, count(checkedAt) AS checked FROM (${linked})`, pid, watchId);
+      const stored = all(`SELECT r.region_id AS regionId, count(DISTINCT l.advertiserId) AS advertisers, count(DISTINCT l.id) AS ads,
+          max(r.last_shown) AS lastShown
+        FROM (${linked}) l JOIN creative_regions r ON r.creative_id = l.id
+        GROUP BY r.region_id ORDER BY advertisers DESC, ads DESC`, pid, watchId)
+        .map(row => ({ ...row, iso: regionIdToIso(row.regionId) }));
+      return { watchId, live, stored, storedCoverage: { ads: totals.ads, withCountries: totals.checked } };
     },
     setQuickCount(watchId, { at, running, sampled, more, total = null, raw = null }) {
       run(`INSERT INTO quick_counts (watch_id, at, running, sampled, more, total, raw) VALUES (?, ?, ?, ?, ?, ?, ?)

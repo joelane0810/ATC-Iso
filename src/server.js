@@ -2,6 +2,8 @@ import { isSqliteBusy } from './db.js';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { ADFRAME_HTML } from './preview-snapshot.js';
 import { measureMemory } from './memory.js';
+import { createIdempotency, validIdempotencyKey } from './idempotency.js';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +20,7 @@ const vietnamTime = new Intl.DateTimeFormat('vi-VN', {
 function regionsCooldown(res, resumeAt) {
   return json(res, 409, {
     error: 'Đang tạm nghỉ sau khi Google chặn — thử lại sau ' + vietnamTime.format(new Date(resumeAt)) + '.',
+    code: 'SCAN_COOLDOWN', resumeAt,
   });
 }
 
@@ -42,7 +45,8 @@ function noContent(res) {
   return res.end();
 }
 
-async function readBody(req, allowEmpty = false) {
+async function readRaw(req) {
+  if (req.cachedBody) return req.cachedBody;
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
@@ -50,6 +54,14 @@ async function readBody(req, allowEmpty = false) {
     if (size <= 16384) chunks.push(chunk);
   }
   if (size > 16384) throw new Error('Thông tin gửi quá dài.');
+  req.cachedBody = Buffer.concat(chunks);
+  return req.cachedBody;
+}
+
+async function readBody(req, allowEmpty = false) {
+  const raw = await readRaw(req);
+  const size = raw.length;
+  const chunks = [raw];
   if (allowEmpty && !size) return {};
   try {
     const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -90,7 +102,9 @@ async function serveFile(res, dir, name, headers = {}) {
 
 export async function startServer({
   store, port = 4317, host = '127.0.0.1', triggerScan, isScanning, waitForAcquisition = false, lanUrls = () => [], access = null, accessStatus = () => null, readScanProgress = () => null, imagingStatus = () => null, backupStatus = async () => null, runBackupNow = null,
+  idempotencyFile = null,
 }) {
+  const idempotency = createIdempotency({ file: idempotencyFile });
   const hasCreativeForProfile = store.hasCreativeForProfile?.bind(store);
   const webStore = store.forWeb?.();
   store = webStore ?? store;
@@ -105,8 +119,37 @@ export async function startServer({
       return res.end(`ATC Iso chỉ mở cho máy trong mạng ${access.name}.`);
     }
     try {
-      const [path] = req.url.split('?');
+      let [path] = req.url.split('?');
       const params = new URL(req.url, 'http://localhost').searchParams;
+      // API có phiên bản: /api/v1/... là đường chính thức cho bên ngoài (Loomline); /api/... giữ cho giao diện.
+      if (path.startsWith('/api/')) res.setHeader?.('X-API-Version', '1');
+      if (path === '/api/v1' || path.startsWith('/api/v1/')) path = '/api' + path.slice(7);
+      if (method === 'GET' && path === '/api/meta') {
+        return json(res, 200, { app: 'atc-iso', apiVersion: 1, idempotency: 'Idempotency-Key', scanStatuses: ['running', 'ok', 'partial', 'blocked', 'error', 'cooldown'] });
+      }
+      // Mã yêu cầu chống tạo trùng cho mọi lệnh POST/PATCH/DELETE có gửi Idempotency-Key.
+      const idemKey = req.headers['idempotency-key'];
+      if (idemKey != null && path.startsWith('/api/') && method !== 'GET') {
+        if (!validIdempotencyKey(idemKey)) return json(res, 400, { error: 'Idempotency-Key phải dài 8–128 ký tự (chữ, số, . _ : -).' });
+        const raw = await readRaw(req);
+        const begun = idempotency.begin(idemKey, `${method} ${path} ${raw.toString('utf8')}`);
+        if (begun.state === 'conflict') return json(res, 422, { error: 'Idempotency-Key này đã dùng cho một yêu cầu khác.' });
+        if (begun.state === 'pending') return json(res, 409, { error: 'Yêu cầu cùng mã đang được xử lý.' });
+        if (begun.state === 'done') {
+          res.setHeader?.('Idempotent-Replay', 'true');
+          res.writeHead(begun.status, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(begun.body ?? '');
+        }
+        const writeHead = res.writeHead.bind(res);
+        const end = res.end.bind(res);
+        let statusCode = 200;
+        res.writeHead = (code, ...rest) => { statusCode = code; return writeHead(code, ...rest); };
+        res.end = (body, ...rest) => {
+          idempotency.finish(idemKey, statusCode, body == null ? '' : String(body));
+          return end(body, ...rest);
+        };
+        req.requestId = idemKey;
+      }
       if (path === '/api/profiles') {
         if (method === 'GET') return json(res, 200, await store.listProfiles());
         if (method === 'POST') {
@@ -116,6 +159,20 @@ export async function startServer({
         }
       }
       if (method === 'GET' && path === '/api/memory') return json(res, 200, await measureMemory());
+      // Lượt quét: tra theo số lượt hoặc theo mã yêu cầu đã gửi khi bắt đầu, để bên gọi xác nhận đã xong và đủ hay chưa.
+      const scanRoute = path.match(/^\/api\/scans(?:\/(\d+))?$/);
+      if (method === 'GET' && scanRoute) {
+        if (scanRoute[1]) {
+          const found = await store.getScan(Number(scanRoute[1]));
+          return found ? json(res, 200, found) : json(res, 404, { error: 'Không có lượt quét này.' });
+        }
+        const requestId = params.get('requestId');
+        if (requestId) {
+          const found = await store.findScanByRequest(requestId);
+          return found ? json(res, 200, found) : json(res, 404, { error: 'Chưa có lượt quét nào mang mã này.' });
+        }
+        return json(res, 200, await store.listScans(Math.min(Number(params.get('limit')) || 20, 100)));
+      }
       if (method === 'POST' && path === '/api/backup' && runBackupNow) return json(res, 200, await runBackupNow());
       if (method === 'GET' && path === '/api/status') {
         const active = await scanning();
@@ -136,23 +193,41 @@ export async function startServer({
         return json(res, 200, { scanning: active, scanningWatchId, last, lanUrls: lanUrls(),
           ...(Object.keys(owners).length ? { owners } : {}),
           ...(backup ? { backup } : {}), ...(images ? { images } : {}),
-          ...(fresh ? { progress } : {}), ...(accessStatus() ? { gateway: accessStatus() } : {}) });
+          ...(fresh ? { progress } : {}), ...(progress ? { lastRun: progress } : {}), ...(accessStatus() ? { gateway: accessStatus() } : {}) });
       }
       if (method === 'GET' && path === '/api/suggest') {
         return json(res, 200, await store.suggest(params.get('q') ?? ''));
       }
       const regionsRoute = path.match(/^\/api\/profiles\/([\w-]+)\/creatives\/([^/]*)\/regions$/);
       const groupRegionsRoute = path.match(/^\/api\/profiles\/([\w-]+)\/watches\/([a-z0-9-]+)\/(group-regions|regions)$/i);
-      if (method === 'POST' && (path === '/api/scan' || regionsRoute || groupRegionsRoute)) {
+      const brandRoute = path.match(/^\/api\/profiles\/([\w-]+)\/watches\/([a-z0-9-]+)\/(brand-count|countries)$/i);
+      // Số nhà quảng cáo theo nước của một mục dự án (đọc ATC có lọc nước + từ dữ liệu quốc gia đã lấy).
+      if (method === 'GET' && brandRoute && brandRoute[3] === 'countries') {
+        return json(res, 200, await store.brandCountries(brandRoute[1], brandRoute[2]));
+      }
+      let brandCount = null;
+      if (method === 'POST' && brandRoute && brandRoute[3] === 'brand-count') {
+        const { countries } = await readBody(req);
+        const codes = Array.isArray(countries) ? [...new Set(countries.map(code => String(code).toUpperCase()))] : [];
+        if (!codes.length || codes.length > 10 || codes.some(code => !/^[A-Z]{2}$/.test(code))) {
+          return json(res, 400, { error: 'Gửi từ 1 đến 10 mã nước hai chữ (vd. ["US","DE"]).' });
+        }
+        brandCount = { watchId: brandRoute[2], countries: codes };
+      }
+      if (method === 'POST' && (path === '/api/scan' || regionsRoute || groupRegionsRoute || brandCount)) {
         let watchId = null;
         let creativeIds;
         let automatic = false;
         let quick = false;
+        // Mã của lượt quét này: dùng Idempotency-Key nếu có, không thì tạo mới. Tra lại bằng GET /api/v1/scans?requestId=…
+        const requestId = req.requestId ?? randomUUID();
         if (regionsRoute) {
           const [, , creativeId] = regionsRoute;
           if (!/^CR\d+$/.test(creativeId)) return json(res, 409, { error: 'Mã mẫu quảng cáo không hợp lệ.' });
           creativeIds = [creativeId];
           automatic = (await readBody(req, true)).automatic === true;
+        } else if (brandCount) {
+          // đã kiểm ở trên
         } else if (groupRegionsRoute) {
           // Lấy quốc gia cho mọi mẫu của một nhóm (vd. một dự án trong nhà quảng cáo).
           const [, pid, wid, kind] = groupRegionsRoute;
@@ -173,7 +248,7 @@ export async function startServer({
         }
         if (await scanning() || scanPending) return json(res, 409, { error: 'Đang có lượt quét.' });
         scanPending = true;
-        pendingWatchId = regionsRoute || groupRegionsRoute ? 'regions' : quick ? 'quick' : watchId;
+        pendingWatchId = brandCount ? 'brand-count' : regionsRoute || groupRegionsRoute ? 'regions' : quick ? 'quick' : watchId;
         let validated = false;
         try {
           if (regionsRoute) {
@@ -198,7 +273,7 @@ export async function startServer({
             acknowledged = true;
             resolve({});
           };
-          Promise.resolve().then(() => triggerScan(acquired, watchId, creativeIds, quick ? { quick } : { automatic })).then(acquired, (error) => {
+          Promise.resolve().then(() => triggerScan(acquired, watchId, creativeIds, { ...(quick ? { quick } : { automatic }), requestId, ...(brandCount ? { brandCount } : {}) })).then(acquired, (error) => {
             if (error.code === 'SCAN_BUSY') resolve({ busy: true });
             else if (error.code === 'SCAN_COOLDOWN') resolve({ resumeAt: error.resumeAt });
             else {
@@ -211,7 +286,7 @@ export async function startServer({
         const { busy, resumeAt } = await accepted;
         if (busy) return json(res, 409, { error: 'Đang có lượt quét.' });
         if (resumeAt) return regionsCooldown(res, resumeAt);
-        return json(res, 202, { scanning: true });
+        return json(res, 202, { scanning: true, requestId });
       }
 
       const profile = path.match(/^\/api\/profiles\/([\w-]+)\/(watchlist|ads|summary|series|groups|trash)(?:\/([\w.-]+))?$/);

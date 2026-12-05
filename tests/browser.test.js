@@ -58,7 +58,7 @@ test('landing blocks on ATC /sorry and on the CAPTCHA DOM at status 200', async 
 });
 
 test('RPC checks block headers before reading the body and applies a deadline', async () => {
-  for (const [status, type] of [[429, 'application/json'], [200, 'text/html; charset=UTF-8']]) {
+  for (const [status, type, kind] of [[429, 'application/json', 'rate_limited'], [200, 'text/html; charset=UTF-8', 'html']]) {
     let requested = 0;
     const client = await chrome({ fetchResponse: async (url, options) => {
       requested++;
@@ -69,8 +69,9 @@ test('RPC checks block headers before reading the body and applies a deadline', 
         text() { assert.fail('blocked body should not be read'); },
       };
     } }).open();
-    await assert.rejects(client.rpc('SearchService/SearchCreatives', {}), BlockedError);
-    await assert.rejects(client.rpc('SearchService/SearchCreatives', {}), BlockedError);
+    await assert.rejects(client.rpc('SearchService/SearchCreatives', {}), error => error.kind === kind
+      && (kind === 'html') === (error.name === 'UnexpectedResponseError'));
+    await assert.rejects(client.rpc('SearchService/SearchCreatives', {}), error => error.kind === kind);
     assert.equal(requested, 1);
   }
 });
@@ -78,17 +79,17 @@ test('RPC checks block headers before reading the body and applies a deadline', 
 test('image download propagates 429, HTML and /sorry redirects without another request', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'atc-browser-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  for (const direct of [
-    response({ status: 429 }),
-    response({ headers: { 'content-type': 'text/html' } }),
-    response({ body: '<html>CAPTCHA</html>' }),
-    response({ status: 302, headers: { location: atc + '/sorry/index' } }),
+  for (const [direct, kind] of [
+    [response({ status: 429 }), 'rate_limited'],
+    [response({ headers: { 'content-type': 'text/html' } }), 'html'],
+    [response({ body: '<html>CAPTCHA</html>' }), 'html'],
+    [response({ status: 302, headers: { location: atc + '/sorry/index' } }), 'captcha'],
   ]) {
     const fake = chrome({ direct });
     const client = await fake.open();
     const ad = { format: 'image', imageUrl: 'https://example.com/preview.png' };
-    await assert.rejects(client.captureImage(ad, join(dir, 'CR1')), BlockedError);
-    await assert.rejects(client.captureImage(ad, join(dir, 'CR2')), BlockedError);
+    await assert.rejects(client.captureImage(ad, join(dir, 'CR1')), error => error.kind === kind);
+    await assert.rejects(client.captureImage(ad, join(dir, 'CR2')), error => error.kind === kind);
     assert.deepEqual(fake.calls, [ad.imageUrl]);
   }
 });

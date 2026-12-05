@@ -6,10 +6,9 @@ import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, errors } from 'playwright-core';
 import { isAtcUrl } from './tab-guard.js';
-import { BlockedError, isBlockedResponse, parseCreativeRegions, RPC_BASE } from './atc.js';
+import { BlockedError, classifyResponse, isBlockedResponse, parseCreativeRegions, responseError, RPC_BASE } from './atc.js';
 
 const landingUrl = 'https://adstransparency.google.com/?region=anywhere';
-const blockedMessage = 'Google đã chặn lượt quét';
 const imageTimeout = 8_000;
 const imageExtensions = new Map([
   ['image/jpeg', '.jpg'],
@@ -48,9 +47,8 @@ function responseMetadata(response) {
 }
 
 function assertUnblocked({ redirectedTo, ...response }) {
-  if (isBlockedResponse(response) || isBlockedResponse({ url: redirectedTo })) {
-    throw new BlockedError(blockedMessage);
-  }
+  const kind = classifyResponse(response) ?? (classifyResponse({ url: redirectedTo }) ? 'captcha' : null);
+  if (kind) throw responseError(kind);
 }
 
 async function captureDirectImage(context, imageUrl, destNoExt) {
@@ -92,7 +90,7 @@ export async function openChromeClient({
   let page;
   let detailPage;
   let openingTab = true;
-  let blocked = false;
+  let blocked = null; // loại chặn đã gặp: 'rate_limited' | 'captcha' | 'html' | 'redirect'
   let nextAt = 0;
   const markRequest = () => { nextAt = performance.now() + minDelayMs + Math.random() * jitterMs; };
   const isSorry = () => isBlockedResponse({ url: page.url() })
@@ -112,20 +110,18 @@ export async function openChromeClient({
       const request = response.request();
       if (!request.isNavigationRequest() || request.resourceType() !== 'document') return;
       const { status, url, redirectedTo } = responseMetadata(response);
-      blocked ||= isBlockedResponse({ status, url }) || isBlockedResponse({ url: redirectedTo });
+      blocked ||= classifyResponse({ status, url }) ?? (isBlockedResponse({ url: redirectedTo }) ? 'captcha' : null);
     });
     page.on('framenavigated', frame => {
-      if (frame === page.mainFrame() && isBlockedResponse({ url: frame.url() })) blocked = true;
+      if (frame === page.mainFrame() && isBlockedResponse({ url: frame.url() })) blocked ||= 'captcha';
     });
     markRequest();
     const response = await page.goto(landingUrl, { waitUntil: 'domcontentloaded', timeout: rpcTimeout });
-    blocked ||= isSorry() || response?.status() === 429;
-    if (!blocked) {
-      blocked = await page.evaluate(hasCaptcha);
-    }
+    blocked ||= isSorry() ? 'captcha' : response?.status() === 429 ? 'rate_limited' : null;
+    if (!blocked && await page.evaluate(hasCaptcha)) blocked = 'captcha';
     if (!blocked && response && !response.ok()) throw new Error(`Google trả về lỗi ${response.status()}`);
   } catch (error) {
-    if (blocked || (page && isSorry())) blocked = true;
+    if (blocked || (page && isSorry())) blocked ||= 'captcha';
     else {
       await context.close();
       throw error;
@@ -133,22 +129,26 @@ export async function openChromeClient({
   }
   if (blocked) {
     await context.close();
-    throw new BlockedError(blockedMessage);
+    throw responseError(blocked);
   }
 
   let queue = Promise.resolve();
 
   async function paced(operation) {
-    if (blocked || isSorry()) throw new BlockedError(blockedMessage);
+    if (blocked || isSorry()) throw responseError(blocked || 'captcha');
     const waitMs = Math.ceil(nextAt - performance.now());
     if (waitMs > 0) await delay(waitMs);
-    if (blocked || isSorry()) throw new BlockedError(blockedMessage);
+    if (blocked || isSorry()) throw responseError(blocked || 'captcha');
     try {
       return await operation();
     } catch (error) {
-      if (error instanceof BlockedError || blocked || isSorry()) {
-        blocked = true;
-        throw new BlockedError(blockedMessage);
+      if (error instanceof BlockedError || error?.name === 'UnexpectedResponseError') {
+        blocked ||= error.kind;
+        throw error;
+      }
+      if (blocked || isSorry()) {
+        blocked ||= 'captcha';
+        throw responseError(blocked);
       }
       throw error;
     }
@@ -193,7 +193,8 @@ export async function openChromeClient({
           : '',
       };
     }, { url: `${RPC_BASE}/${method}?authuser=`, req, timeout: rpcTimeout });
-    if (response.redirected || blocked || isSorry()) throw new BlockedError(blockedMessage);
+    if (blocked || isSorry()) throw responseError(blocked || 'captcha');
+    if (response.redirected) throw responseError('redirect');
     assertUnblocked(response);
     if (response.status < 200 || response.status >= 300) {
       throw new Error(`Google trả về lỗi ${response.status}`);
@@ -224,20 +225,19 @@ export async function openChromeClient({
       if (matches || host === 'adstransparency.google.com') {
         assertUnblocked({ status, url, redirectedTo, contentType: matches ? contentType : '' });
       } else if (isBlockedResponse({ url: redirectedTo })) {
-        throw new BlockedError(blockedMessage);
+        throw responseError('captcha');
       }
       return matches;
     }, { timeout: detailTimeout });
     markRequest();
     const navigation = detailPage.goto(url.href, { waitUntil: 'domcontentloaded', timeout: detailTimeout })
       .then(async response => {
-        if (isSorry() || response?.status() === 429 || await detailPage.evaluate(hasCaptcha)) {
-          throw new BlockedError(blockedMessage);
-        }
+        if (response?.status() === 429) throw responseError('rate_limited');
+        if (isSorry() || await detailPage.evaluate(hasCaptcha)) throw responseError('captcha');
       });
     try {
       const [response] = await Promise.all([detail, navigation]);
-      if (blocked || isSorry()) throw new BlockedError(blockedMessage);
+      if (blocked || isSorry()) throw responseError(blocked || 'captcha');
       if (!response.ok()) {
         if (debugDir && !debugSaved) {
           debugSaved = true;
@@ -266,7 +266,7 @@ export async function openChromeClient({
     } catch (error) {
       if (!(error instanceof errors.TimeoutError)) throw error;
       log(`Trang chi tiết ${creativeId}: hết thời gian chờ (${detailPage.url()})`);
-      if (isSorry() || await detailPage.evaluate(hasCaptcha)) throw new BlockedError(blockedMessage);
+      if (isSorry() || await detailPage.evaluate(hasCaptcha)) throw responseError('captcha');
       if (debugDir && !debugSaved) {
         debugSaved = true;
         try {
@@ -291,15 +291,19 @@ export async function openChromeClient({
     },
 
     async captureImage(ad, destNoExt) {
-      if (blocked || isSorry()) throw new BlockedError(blockedMessage);
+      if (blocked || isSorry()) throw responseError(blocked || 'captcha');
       if (!ad.imageUrl) return null;
       try {
         await mkdir(dirname(destNoExt), { recursive: true });
         return await captureDirectImage(context, ad.imageUrl, destNoExt);
       } catch (error) {
-        if (error instanceof BlockedError || blocked || isSorry()) {
-          blocked = true;
-          throw new BlockedError(blockedMessage);
+        if (error instanceof BlockedError || error?.name === 'UnexpectedResponseError') {
+          blocked ||= error.kind;
+          throw error;
+        }
+        if (blocked || isSorry()) {
+          blocked ||= 'captcha';
+          throw responseError(blocked);
         }
         log(`Không tải được ảnh xem trước ${ad.creativeId ?? ''}: ${error.message}`);
         return null;

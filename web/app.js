@@ -2404,8 +2404,11 @@ function scanTargetName(id) {
 function renderScanStatus() {
   const { last, scanningWatchId } = scanStatus ?? {};
   const label = scanTargetName(scanningWatchId);
-  const labels = { ok: 'Hoàn tất', blocked: 'Bị Google chặn', error: 'Gặp lỗi' };
+  const labels = { ok: 'Hoàn tất', partial: 'Hoàn tất một phần', blocked: 'Bị Google chặn', error: 'Gặp lỗi' };
   let message = labels[last?.status] ?? 'Chưa có lượt quét.';
+  // Chưa đủ thì nói rõ vì sao (vd. "2 mục quét chưa đủ"); lỗi thì nói rõ loại lỗi.
+  if (last?.status === 'partial' && last.partialReasons?.length) message += ' · ' + last.partialReasons.join(', ');
+  if (last?.status === 'error' && last.error) message += ' · ' + last.error;
   const at = (value) => displayDate(value, vietnamTime);
   const resting = last?.resumeAt && Date.parse(last.resumeAt) > Date.now();
   if (last?.status === 'blocked' || last?.status === 'cooldown' || resting) {
@@ -2419,6 +2422,7 @@ function renderScanStatus() {
     message = scanningWatchId === 'regions' ? 'Đang lấy quốc gia…'
       + (regionState?.regionsTotal > 1 ? ' ' + regionState.regionsDone + '/' + regionState.regionsTotal + ' mẫu' : '')
       : scanningWatchId === 'quick' ? 'Đang đếm nhanh nhà quảng cáo chưa có dữ liệu hôm nay…'
+      : scanningWatchId === 'brand-count' ? 'Đang đếm nhà quảng cáo theo nước…'
       : 'Đang quét ' + (label || (scanningWatchId ? 'một mục' : 'tất cả (mọi hồ sơ)')) + '…';
   }
   const active = scanning || startingScan;
