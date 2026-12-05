@@ -388,7 +388,7 @@ test('region requests use the scan lock and require a creative from the profile'
   });
   assert.equal(launched, 0);
   const time = new Date(+new Date(resumeAt) + 7 * 3_600_000).toISOString().slice(11, 16);
-  const cooldownMessage = { error: `Đang tạm nghỉ sau khi Google chặn — thử lại sau ${time}.` };
+  const cooldownMessage = { error: `Đang tạm nghỉ sau khi Google chặn — thử lại sau ${time}.`, code: 'SCAN_COOLDOWN', resumeAt };
   cooldownAtAcquisition = true;
   const race = await request(`/api/profiles/${id}/creatives/CR1/regions`, {
     method: 'POST', body: JSON.stringify({ automatic: true }),
