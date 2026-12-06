@@ -316,7 +316,7 @@ function holdView(anchor) {
   const settle = pinView(anchor, topOf(anchor), scroller);
   let stopped = false;
   const stop = () => { stopped = true; };
-  const events = ['wheel', 'touchstart', 'keydown'];
+  const events = ['wheel', 'touchstart', 'keydown', 'pointerdown'];
   for (const name of events) addEventListener(name, stop, { passive: true, once: true });
   const tick = () => { if (!stopped) settle(); };
   queueMicrotask(tick);
@@ -329,7 +329,7 @@ if (viewRoot && typeof viewRoot.addEventListener === 'function' && typeof getCom
   viewRoot.addEventListener('click', (event) => {
     const target = event.target instanceof Element ? event.target : null;
     const anchor = target?.closest('[data-anchor], button, summary, [role="link"], tr');
-    if (anchor && viewRoot.contains(anchor)) holdView(anchor);
+    if (anchor && viewRoot.contains(anchor) && anchor.getAttribute('data-pin') !== 'none') holdView(anchor);
   }, true);
 }
 
@@ -1322,13 +1322,16 @@ function fillOverviewGroups(panel, watch, groups) {
   if (groups.length <= 5) return;
   const more = element('button', expanded ? 'Thu gọn' : 'Xem thêm');
   more.type = 'button';
+  // «Thu gọn» kéo nút lên trên: giữ nút đứng yên. «Xem thêm» chỉ thêm mục bên dưới: màn hình không cần động.
+  more.setAttribute('data-anchor', 'm:' + watch.watchId);
+  if (!expanded) more.setAttribute('data-pin', 'none');
   more.onclick = () => {
     closeGroup();
     showDetail();
     if (expanded) expandedLists.delete(watch.watchId);
     else expandedLists.add(watch.watchId);
     fillOverviewGroups(panel, watch, groups);
-    panel.lastElementChild.focus();
+    panel.lastElementChild.focus({ preventScroll: true });
   };
   panel.append(more);
 }
