@@ -257,6 +257,7 @@ async function loadProfileData({ refreshChart = true, reopenGroup = false } = {}
   ads = gridResults ? gridResults.filter((ad) => ad.platform === 'search') : rangeAds;
   watchCounts = new Map(summary.watches.map((watch) => [watch.watchId, watch]));
   if (watchId && !watches.some((watch) => watch.id === watchId)) return chooseWatch('');
+  const restoreView = currentWatch === watchId ? rememberView() : null;
   renderWatches();
   renderAds();
   renderScanStatus();
@@ -266,7 +267,70 @@ async function loadProfileData({ refreshChart = true, reopenGroup = false } = {}
   } else if (chart?.error) {
     byId('watch-chart').replaceChildren(element('p', 'Không tải được biểu đồ.'));
   }
+  restoreView?.();
   if (currentGroup) await renderedGroups.get(currentGroup.watchId)?.get(currentGroup.key)?.onclick();
+  restoreView?.();
+}
+
+// ——— Giữ góc nhìn ———
+// Mở/đóng một mục, tải lại dữ liệu khi đang quét: nội dung đổi nhưng chỗ người dùng đang nhìn phải đứng yên.
+const viewRoot = byId('gallery');
+
+function scrollParent(node) {
+  if (typeof getComputedStyle !== 'function') return null;
+  for (let el = node.parentElement; el; el = el.parentElement) {
+    const { overflowY } = getComputedStyle(el);
+    if ((overflowY === 'auto' || overflowY === 'scroll') && el.scrollHeight > el.clientHeight) return el;
+  }
+  return document.scrollingElement;
+}
+
+const topOf = (el) => el.getBoundingClientRect().top;
+
+// Bù độ cuộn để mốc về đúng vị trí cũ trên màn hình. Mốc mất (vẽ lại) thì tìm lại theo data-anchor.
+function pinView(anchor, before, scroller) {
+  const key = anchor.getAttribute?.('data-anchor');
+  const find = () => anchor.isConnected ? anchor
+    : key ? viewRoot?.querySelector('[data-anchor="' + CSS.escape(key) + '"]') : null;
+  return () => {
+    const node = find();
+    if (!node || !scroller) return;
+    const shift = topOf(node) - before;
+    if (Math.abs(shift) > 1) scroller.scrollTop += shift;
+  };
+}
+
+// Trước khi vẽ lại: lấy mục đầu tiên đang hiện trên màn hình làm mốc.
+function rememberView() {
+  if (!viewRoot || typeof viewRoot.querySelectorAll !== 'function' || typeof getComputedStyle !== 'function') return null;
+  const anchor = [...viewRoot.querySelectorAll('[data-anchor]')].find((el) => el.getBoundingClientRect?.().bottom > 0);
+  if (!anchor) return null;
+  return pinView(anchor, topOf(anchor), scrollParent(anchor));
+}
+
+// Sau mỗi cú bấm trong khung giữa: giữ mục vừa bấm đứng yên trong lúc nội dung quanh nó mở/đóng/tải xong.
+// Người dùng tự cuộn (lăn chuột, chạm, phím) thì thôi giữ.
+function holdView(anchor) {
+  const scroller = scrollParent(anchor);
+  if (!scroller) return;
+  const settle = pinView(anchor, topOf(anchor), scroller);
+  let stopped = false;
+  const stop = () => { stopped = true; };
+  const events = ['wheel', 'touchstart', 'keydown'];
+  for (const name of events) addEventListener(name, stop, { passive: true, once: true });
+  const tick = () => { if (!stopped) settle(); };
+  queueMicrotask(tick);
+  requestAnimationFrame(tick);
+  for (const delay of [50, 150, 400, 900, 1600, 2600]) setTimeout(tick, delay);
+  setTimeout(() => { for (const name of events) removeEventListener(name, stop); }, 2700);
+}
+
+if (viewRoot && typeof viewRoot.addEventListener === 'function' && typeof getComputedStyle === 'function') {
+  viewRoot.addEventListener('click', (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const anchor = target?.closest('[data-anchor], button, summary, [role="link"], tr');
+    if (anchor && viewRoot.contains(anchor)) holdView(anchor);
+  }, true);
 }
 
 function chooseWatch(id) {
@@ -1177,6 +1241,7 @@ function renderOverviewWatches() {
 function overviewWatchRows(watch, groups, columns, allTime) {
   const row = element('tr');
   row.className = 'overview-card';
+  row.setAttribute('data-anchor', 'w:' + watch.watchId);
   const expansion = element('tr');
   expansion.className = 'overview-expansion';
   const panel = element('td');
@@ -1302,6 +1367,7 @@ function groupRow(watch, group) {
   const row = element('button');
   row.type = 'button';
   row.className = 'group-row';
+  row.setAttribute('data-anchor', 'g:' + watch.watchId + '|' + group.key);
   row.setAttribute('aria-expanded', 'false');
   if (!renderedGroups.has(watch.watchId)) renderedGroups.set(watch.watchId, new Map());
   renderedGroups.get(watch.watchId).set(group.key, row);
@@ -1379,7 +1445,7 @@ function groupRow(watch, group) {
   // Chỉ dự án trong nhà quảng cáo mới có nút; nhà QC trong dự án có thể tới cả nghìn ads nên không có.
   if (group.key && group.groupType === 'domain') controls.append(groupRegionsButton(watch, group));
   wrapper.append(controls, panel);
-  row.onclick = () => keepInPlace(row, () => {
+  row.onclick = () => {
     const alreadyOpen = openGroup?.row === row;
     closeGroup();
     if (!regionLookup || regionLookup.pid !== profile.value || regionLookup.creativeId !== selectedAd?.creativeId) {
@@ -1395,36 +1461,10 @@ function groupRow(watch, group) {
     message.setAttribute('role', 'status');
     panel.append(message);
     return loadGroupAds(request, group.name, message);
-  });
+  };
   return wrapper;
 }
 
-// Bấm mở/đóng một nhóm: nhóm đang mở phía trên bị thu lại sẽ kéo dòng vừa bấm lên. Giữ dòng đó đứng yên
-// đúng chỗ người dùng vừa bấm bằng cách bù lại độ cuộn của khung chứa.
-function scrollParent(node) {
-  if (typeof getComputedStyle !== 'function') return null;
-  for (let el = node.parentElement; el; el = el.parentElement) {
-    const { overflowY } = getComputedStyle(el);
-    if ((overflowY === 'auto' || overflowY === 'scroll') && el.scrollHeight > el.clientHeight) return el;
-  }
-  return document.scrollingElement;
-}
-
-function keepInPlace(anchor, change) {
-  const scroller = typeof anchor.getBoundingClientRect === 'function' ? scrollParent(anchor) : null;
-  if (!scroller) return change();
-  const before = anchor.getBoundingClientRect().top;
-  const settle = () => {
-    if (!anchor.isConnected) return;
-    const shift = anchor.getBoundingClientRect().top - before;
-    if (Math.abs(shift) > 1) scroller.scrollTop += shift;
-  };
-  const result = change();
-  settle();
-  globalThis.requestAnimationFrame?.(settle);
-  Promise.resolve(result).finally(settle).catch(() => {});
-  return result;
-}
 
 // Lấy quốc gia cho mọi mẫu của nhóm (vd. cả dự án trong một nhà quảng cáo).
 function groupRegionsButton(watch, group) {
@@ -1521,6 +1561,7 @@ function renderGrid(grid, visible) {
     const button = element('button');
     button.className = 'ad';
     button.type = 'button';
+    button.setAttribute('data-anchor', 'a:' + ad.creativeId);
     const info = element('span');
     info.className = 'ad-info';
     const dates = element('span', 'Bắt đầu ' + displayDate(ad.firstShown)
