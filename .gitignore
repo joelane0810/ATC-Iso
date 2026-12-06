@@ -5,3 +5,4 @@ logs/
 backup-key.txt
 data/api-keys.json
 data/idempotency.json
+affhub-plugin.json
