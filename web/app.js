@@ -318,6 +318,18 @@ function holdView(anchor) {
   const stop = () => { stopped = true; };
   const events = ['wheel', 'touchstart', 'keydown', 'pointerdown'];
   for (const name of events) addEventListener(name, stop, { passive: true, once: true });
+  // Đóng một mục gần cuối trang làm trang ngắn lại và trình duyệt tự kéo màn hình lên: giữ chiều cao cũ
+  // tới khi người dùng tự cuộn.
+  if (scroller === document.scrollingElement && viewRoot.style) {
+    viewRoot.style.minHeight = Math.max(viewRoot.offsetHeight, parseFloat(viewRoot.style.minHeight) || 0) + 'px';
+    // Bấm tiếp không nhả (nhả lúc bấm sẽ kéo màn hình ngay trước cú bấm); chỉ nhả khi tự cuộn.
+    const scrollInputs = ['wheel', 'touchstart', 'keydown'];
+    const release = () => {
+      viewRoot.style.minHeight = '';
+      for (const name of scrollInputs) removeEventListener(name, release);
+    };
+    for (const name of scrollInputs) addEventListener(name, release, { passive: true, once: true });
+  }
   const tick = () => { if (!stopped) settle(); };
   queueMicrotask(tick);
   requestAnimationFrame(tick);
@@ -328,8 +340,12 @@ function holdView(anchor) {
 if (viewRoot && typeof viewRoot.addEventListener === 'function' && typeof getComputedStyle === 'function') {
   viewRoot.addEventListener('click', (event) => {
     const target = event.target instanceof Element ? event.target : null;
-    const anchor = target?.closest('[data-anchor], button, summary, [role="link"], tr');
-    if (anchor && viewRoot.contains(anchor) && anchor.getAttribute('data-pin') !== 'none') holdView(anchor);
+    let anchor = target?.closest('[data-anchor], button, summary, [role="link"], tr');
+    if (anchor?.getAttribute('data-pin') === 'previous') {
+      const previous = anchor.previousElementSibling;
+      anchor = previous?.matches('[data-anchor]') ? previous : previous?.querySelector('[data-anchor]') ?? anchor;
+    }
+    if (anchor && viewRoot.contains(anchor)) holdView(anchor);
   }, true);
 }
 
@@ -1322,9 +1338,9 @@ function fillOverviewGroups(panel, watch, groups) {
   if (groups.length <= 5) return;
   const more = element('button', expanded ? 'Thu gọn' : 'Xem thêm');
   more.type = 'button';
-  // «Thu gọn» kéo nút lên trên: giữ nút đứng yên. «Xem thêm» chỉ thêm mục bên dưới: màn hình không cần động.
+  // «Thu gọn» kéo nút lên trên: giữ nút đứng yên. «Xem thêm» thêm mục bên dưới: giữ mục ngay trên nút đứng yên.
   more.setAttribute('data-anchor', 'm:' + watch.watchId);
-  if (!expanded) more.setAttribute('data-pin', 'none');
+  if (!expanded) more.setAttribute('data-pin', 'previous');
   more.onclick = () => {
     closeGroup();
     showDetail();
