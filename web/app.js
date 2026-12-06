@@ -1379,7 +1379,7 @@ function groupRow(watch, group) {
   // Chỉ dự án trong nhà quảng cáo mới có nút; nhà QC trong dự án có thể tới cả nghìn ads nên không có.
   if (group.key && group.groupType === 'domain') controls.append(groupRegionsButton(watch, group));
   wrapper.append(controls, panel);
-  row.onclick = () => {
+  row.onclick = () => keepInPlace(row, () => {
     const alreadyOpen = openGroup?.row === row;
     closeGroup();
     if (!regionLookup || regionLookup.pid !== profile.value || regionLookup.creativeId !== selectedAd?.creativeId) {
@@ -1395,8 +1395,35 @@ function groupRow(watch, group) {
     message.setAttribute('role', 'status');
     panel.append(message);
     return loadGroupAds(request, group.name, message);
-  };
+  });
   return wrapper;
+}
+
+// Bấm mở/đóng một nhóm: nhóm đang mở phía trên bị thu lại sẽ kéo dòng vừa bấm lên. Giữ dòng đó đứng yên
+// đúng chỗ người dùng vừa bấm bằng cách bù lại độ cuộn của khung chứa.
+function scrollParent(node) {
+  if (typeof getComputedStyle !== 'function') return null;
+  for (let el = node.parentElement; el; el = el.parentElement) {
+    const { overflowY } = getComputedStyle(el);
+    if ((overflowY === 'auto' || overflowY === 'scroll') && el.scrollHeight > el.clientHeight) return el;
+  }
+  return document.scrollingElement;
+}
+
+function keepInPlace(anchor, change) {
+  const scroller = typeof anchor.getBoundingClientRect === 'function' ? scrollParent(anchor) : null;
+  if (!scroller) return change();
+  const before = anchor.getBoundingClientRect().top;
+  const settle = () => {
+    if (!anchor.isConnected) return;
+    const shift = anchor.getBoundingClientRect().top - before;
+    if (Math.abs(shift) > 1) scroller.scrollTop += shift;
+  };
+  const result = change();
+  settle();
+  globalThis.requestAnimationFrame?.(settle);
+  Promise.resolve(result).finally(settle).catch(() => {});
+  return result;
 }
 
 // Lấy quốc gia cho mọi mẫu của nhóm (vd. cả dự án trong một nhà quảng cáo).
