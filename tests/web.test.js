@@ -387,10 +387,14 @@ test('cards show advertiser, website, Vietnamese dates and applicable badges', a
     { ...creative, creativeId: 'CR2', domain: null, format: 'video', firstShown: '2026-11-20', lastShown: scanAt },
   ]);
   const cards = await open();
-  const [name, domain, dates, badges, flags] = cards[0].children[1].children;
+  const [name, siteLine, dates, badges, flags] = cards[0].children[1].children;
+  const [domain, openSite] = siteLine.children;
   assert.deepEqual([name.textContent, domain.textContent, dates.textContent], [
     'Example', 'example.com', 'Bắt đầu 08/11/2026 · Gần nhất 10/11/2026',
   ]);
+  // Nút ↗ mở thẳng trang dự án ở tab mới, như ở dạng xem theo dự án.
+  assert.equal(openSite.className, 'open-site');
+  assert.equal(openSite.title, 'Mở example.com ở tab mới');
   assert.deepEqual(badges.children.map((node) => node.textContent), ['Mới', 'Đã dừng']);
   assert.deepEqual(badges.children.map((node) => node.className), ['badge tone-new', 'badge tone-stopped']);
   assert.deepEqual(flags.children.map((node) => node.textContent), ['🇺🇸', '🇻🇳']);

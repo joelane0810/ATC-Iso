@@ -1399,19 +1399,7 @@ function groupRow(watch, group) {
     // Nút mở thẳng trang của dự án ở tab mới (không mở/đóng nhóm).
     const line = element('span');
     line.className = 'group-name-line';
-    const open = element('span', '↗');
-    open.className = 'open-site';
-    open.setAttribute('role', 'link');
-    open.tabIndex = 0;
-    open.title = 'Mở ' + group.name + ' ở tab mới';
-    open.setAttribute('aria-label', open.title);
-    const go = (event) => {
-      event.stopPropagation();
-      event.preventDefault?.();
-      window.open('https://' + group.name, '_blank', 'noopener');
-    };
-    open.onclick = go;
-    open.onkeydown = (event) => { if (event.key === 'Enter' || event.key === ' ') go(event); };
+    const open = openSiteButton(group.name);
     line.append(name, open);
     heading.append(line);
   } else heading.append(name);
@@ -1565,6 +1553,26 @@ async function loadGroupAds(request, name, message) {
   await graph;
 }
 
+// Nút ↗ mở thẳng trang của một tên miền ở tab mới, không kích hoạt dòng/thẻ chứa nó.
+function openSiteButton(domain) {
+  const open = element('span', '↗');
+  open.className = 'open-site';
+  open.setAttribute('role', 'link');
+  open.tabIndex = 0;
+  open.title = 'Mở ' + domain + ' ở tab mới';
+  open.setAttribute('aria-label', open.title);
+  const go = (event) => {
+    event.stopPropagation();
+    event.preventDefault?.();
+    window.open('https://' + domain, '_blank', 'noopener');
+  };
+  open.onclick = go;
+  open.onkeydown = (event) => { if (event.key === 'Enter' || event.key === ' ') go(event); };
+  return open;
+}
+
+const siteDomain = (value) => typeof value === 'string' && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(value);
+
 function domainLabel(ad, tag) {
   // Quảng cáo video: ATC không công bố trang đích nên không thể có tên miền.
   const label = element(tag, ad.domain || (ad.format === 'video' ? 'Video — ATC không công bố tên miền' : 'Chưa rõ tên miền'));
@@ -1586,8 +1594,13 @@ function renderGrid(grid, visible) {
     const dates = element('span', 'Bắt đầu ' + displayDate(ad.firstShown)
       + ' · Gần nhất ' + displayDate(ad.lastShown));
     dates.className = 'ad-dates';
-    info.append(element('strong', ad.advertiserName || ad.domain || 'Chưa rõ'),
-      domainLabel(ad, 'span'), dates);
+    const site = domainLabel(ad, 'span');
+    if (siteDomain(ad.domain)) {
+      const line = element('span');
+      line.className = 'ad-site-line';
+      line.append(site, openSiteButton(ad.domain));
+      info.append(element('strong', ad.advertiserName || ad.domain || 'Chưa rõ'), line, dates);
+    } else info.append(element('strong', ad.advertiserName || ad.domain || 'Chưa rõ'), site, dates);
     const badges = element('span');
     badges.className = 'ad-badges';
     if (isNewAd(ad)) badges.append(badge('Mới', 'new'));

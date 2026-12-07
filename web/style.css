@@ -310,6 +310,8 @@ main {
   flex: none; display: inline-grid; place-items: center; width: 26px; height: 26px;
   border: 1px solid var(--line); border-radius: 6px; color: var(--accent); font-size: 14px; cursor: pointer; background: var(--white);
 }
+.ad-site-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.ad-site-line > span:first-child { min-width: 0; overflow-wrap: anywhere; }
 .open-site:hover { background: var(--selected); border-color: var(--accent); }
 .regions > span { white-space: nowrap; }
 .group-samples { justify-content: flex-end; }
