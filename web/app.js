@@ -310,8 +310,8 @@ function rememberView() {
 
 // Sau mỗi cú bấm trong khung giữa: giữ mục vừa bấm đứng yên trong lúc nội dung quanh nó mở/đóng/tải xong.
 // Người dùng tự cuộn (lăn chuột, chạm, phím) thì thôi giữ.
-function holdView(anchor) {
-  const scroller = scrollParent(anchor);
+function holdView(anchor, until = null) {
+  const scroller = anchor === viewRoot ? document.scrollingElement : scrollParent(anchor);
   if (!scroller) return;
   const settle = pinView(anchor, topOf(anchor), scroller);
   let stopped = false;
@@ -331,10 +331,28 @@ function holdView(anchor) {
     for (const name of scrollInputs) addEventListener(name, release, { passive: true, once: true });
   }
   const tick = () => { if (!stopped) settle(); };
-  queueMicrotask(tick);
-  requestAnimationFrame(tick);
-  for (const delay of [50, 150, 400, 900, 1600, 2600]) setTimeout(tick, delay);
-  setTimeout(() => { for (const name of events) removeEventListener(name, stop); }, 2700);
+  const after = () => {
+    queueMicrotask(tick);
+    requestAnimationFrame(tick);
+    for (const delay of [50, 150, 400, 900, 1600, 2600]) setTimeout(tick, delay);
+    setTimeout(() => { for (const name of events) removeEventListener(name, stop); }, 2700);
+  };
+  if (!until) return after();
+  // Trong lúc tải (có thể lâu với nhà quảng cáo lớn): giữ liên tục, xong rồi giữ thêm một lúc cho ảnh/biểu đồ.
+  const timer = setInterval(tick, 100);
+  Promise.resolve(until).catch(() => {}).finally(() => { clearInterval(timer); after(); });
+}
+
+// Chuyển sang mục/hồ sơ khác: nếu đang cuộn xuống dưới thì đưa đầu khung nội dung lên đầu màn hình một lần,
+// rồi giữ yên chỗ đó suốt lúc tải — không trôi theo biểu đồ, số liệu, ảnh hiện dần.
+function showFromTop(loading) {
+  if (viewRoot && typeof viewRoot.getBoundingClientRect === 'function' && typeof getComputedStyle === 'function'
+      && document.scrollingElement) {
+    const top = viewRoot.getBoundingClientRect().top;
+    if (top < 0) document.scrollingElement.scrollTop += top;
+    holdView(viewRoot, loading);
+  }
+  return loading;
 }
 
 if (viewRoot && typeof viewRoot.addEventListener === 'function' && typeof getComputedStyle === 'function') {
@@ -365,7 +383,7 @@ function chooseWatch(id) {
     if (watch) byId('group-' + kindOf(watch)).open = true;
   }
   byId('gallery-heading').focus({ preventScroll: true });
-  return run(loadProfileData);
+  return showFromTop(run(loadProfileData));
 }
 
 function kindOf(watch) {
@@ -387,7 +405,7 @@ function inlineActions(host, trigger, label, build) {
   const close = () => {
     panel.hidden = true;
     trigger.setAttribute('aria-expanded', 'false');
-    trigger.focus();
+    trigger.focus({ preventScroll: true });
   };
   trigger.setAttribute('aria-expanded', 'false');
   trigger.onclick = () => {
@@ -1439,15 +1457,23 @@ function groupRow(watch, group) {
   if (!group.followed && input) {
     const follow = element('button', 'Theo dõi');
     follow.type = 'button';
-    follow.onclick = () => run(async () => {
+    const kind = group.groupType === 'advertiser' ? 'competitor' : 'project';
+    const add = (groupId) => run(async () => {
       follow.disabled = true;
       try {
-        await addWatch(input, group.groupType === 'advertiser' ? 'competitor' : 'project', null);
+        await addWatch(input, kind, groupId);
       } finally {
         follow.disabled = false;
       }
     });
+    follow.onclick = () => add(null);
     controls.append(follow);
+    // Đã có nhóm cùng loại: hỏi luôn cho vào nhóm nào, khỏi phải thêm vào «Không nhóm» rồi chuyển sau.
+    if (watchGroups.some((item) => item.kind === kind)) {
+      inlineActions(controls, follow, 'Cho ' + group.name + ' vào nhóm', (close) => [
+        ...groupChoices(kind, add), button('Huỷ', close),
+      ]);
+    }
   }
   // Chỉ dự án trong nhà quảng cáo mới có nút; nhà QC trong dự án có thể tới cả nghìn ads nên không có.
   if (group.key && group.groupType === 'domain') controls.append(groupRegionsButton(watch, group));
@@ -2816,7 +2842,7 @@ watchForm.onfocusout = (event) => {
   }
 };
 
-profile.onchange = () => run(selectProfile);
+profile.onchange = () => showFromTop(run(selectProfile));
 filter.onchange = format.onchange = query.oninput = () => run(() => loadProfileData({ refreshChart: false }));
 byId('group-sort').onchange = () => {
   closeGroup();
