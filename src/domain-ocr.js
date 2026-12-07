@@ -114,6 +114,11 @@ export async function createDomainReader() {
       const { data } = await worker.recognize(bufferOrPath);
       return extractDomain(data.text) ?? extractAppStore(data.text);
     },
+    // Toàn bộ chữ đọc được (để nhận ra ảnh chụp trúng trang lỗi của Google).
+    async text(bufferOrPath) {
+      const { data } = await worker.recognize(bufferOrPath);
+      return data.text ?? '';
+    },
     close: () => worker.terminate(),
   };
 }

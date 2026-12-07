@@ -1,7 +1,8 @@
 import { chromium } from 'playwright-core';
 import { isBlockedResponse } from './atc.js';
+import { createDomainReader } from './domain-ocr.js';
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -20,7 +21,56 @@ window.addEventListener('message', function (e) {
 });
 </script></body></html>`;
 const allowedHosts = ['googlevideo.com', 'gstatic.com', 'googleusercontent.com', 'googlesyndication.com', 'googleapis.com', 'ggpht.com', 'ytimg.com'];
-const timeout = 12_000;
+const timeout = 20_000;
+// Chữ của trang lỗi Google lọt vào ảnh chụp.
+export const GOOGLE_ERROR_TEXT = /that[’']s an error|there was an error\. please try again|(?:^|\n)\s*(?:404|500|502|503)\.\s/i;
+
+// Ảnh «rỗng»: trắng trơn, hoặc (khi có chữ đọc được để đối chiếu) gần như không màu và không có chữ —
+// đúng kiểu các thanh xám của khung chờ tải. Không đo được thì không kết luận.
+export function looksEmpty(stats, text = null) {
+  if (!stats) return false;
+  if (stats.white >= 0.995) return true;
+  if (text == null) return false;
+  const letters = (String(text).match(/[\p{L}\p{N}]/gu) ?? []).length;
+  return letters < 12 && stats.colorful < 0.02;
+}
+
+// Chạy trong trình duyệt: thu nhỏ ảnh rồi đếm tỉ lệ điểm trắng, điểm có màu và số sắc độ khác nhau.
+function imageStats(dataUrl) {
+  return new Promise((resolve) => {
+    const image = new Image();
+    image.onerror = () => resolve(null);
+    image.onload = () => {
+      const width = Math.max(1, Math.min(120, image.naturalWidth));
+      const height = Math.max(1, Math.round(image.naturalHeight * width / image.naturalWidth));
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext('2d');
+      context.drawImage(image, 0, 0, width, height);
+      const { data } = context.getImageData(0, 0, width, height);
+      let white = 0;
+      let colorful = 0;
+      const shades = new Set();
+      const total = data.length / 4;
+      for (let i = 0; i < data.length; i += 4) {
+        const [r, g, b] = [data[i], data[i + 1], data[i + 2]];
+        const max = Math.max(r, g, b);
+        const min = Math.min(r, g, b);
+        if (min >= 245) white++;
+        if (max - min > 40) colorful++;
+        shades.add((r >> 4) * 256 + (g >> 4) * 16 + (b >> 4));
+      }
+      resolve({ white: white / total, colorful: colorful / total, distinct: shades.size });
+    };
+    image.src = dataUrl;
+  });
+}
+
+// Đợi ảnh bên trong mọi khung tải xong (tránh chụp trúng khung chờ xám).
+function imagesLoaded() {
+  return [...document.images].every((image) => image.complete);
+}
 
 function scriptUrl(raw) {
   try {
@@ -114,13 +164,20 @@ export async function createSnapshotter({ launch = options => chromium.launch(op
         }
         await Promise.all(page.frames().map(frame => frame.evaluate(holdVideoStart).catch(() => {})));
         await page.waitForTimeout(1500);
+        // Chờ mạng lặng và ảnh trong các khung tải xong, tối đa vài giây (không bắt buộc).
+        await page.waitForLoadState?.('networkidle', { timeout: 6000 }).catch(() => {});
+        for (let tries = 0; tries < 12; tries++) {
+          const done = await Promise.all(page.frames().map(frame => frame.evaluate(imagesLoaded).catch(() => true)));
+          if (done.every(Boolean)) break;
+          await page.waitForTimeout(500);
+        }
         if (blocked || await page.evaluate(previewReady, true) !== true) { note('empty'); return null; }
         // Chỉ coi là mẫu hỏng khi KHUNG LỚN đang hiện trang lỗi của Google; khung đo lường ẩn/nhỏ bỏ qua.
         let visibleError = false;
         for (const frame of page.frames().filter(item => item.parentFrame())) {
           if (await frame.evaluate(previewReady, true).catch(() => false) !== 'error') continue;
           const box = await (await frame.frameElement().catch(() => null))?.boundingBox().catch(() => null);
-          if (box && box.width >= 150 && box.height >= 80) visibleError = true;
+          if (box && box.width >= 100 && box.height >= 50) visibleError = true;
         }
         if (visibleError) {
           note('google-error-frame');
@@ -145,12 +202,28 @@ export async function createSnapshotter({ launch = options => chromium.launch(op
           }
           return null;
         }
+        if (looksEmpty(await this.inspect(png, page))) { note('blank'); return null; }
         return blocked ? null : png;
       } catch (error) {
         note('fail: ' + String(error?.message ?? error).split('\n')[0].slice(0, 160));
         return null;
       } finally {
         await context.close();
+      }
+    },
+    // Số đo ảnh (trắng / có màu / số sắc độ) bằng trình duyệt; lỗi thì trả null (không kết luận).
+    async inspect(png, page = null) {
+      let own = null;
+      try {
+        if (!page) {
+          own = await browser.newContext({ serviceWorkers: 'block' });
+          page = await own.newPage();
+        }
+        return await page.evaluate(imageStats, 'data:image/png;base64,' + Buffer.from(png).toString('base64'));
+      } catch {
+        return null;
+      } finally {
+        await own?.close().catch(() => {});
       }
     },
     close: () => browser.close(),
@@ -175,7 +248,8 @@ async function videoThumbnail(previewUrl, fetchImpl) {
   return data.length > 2000 ? data : null;
 }
 
-export function createSnapshotBackfill({ store, open = createSnapshotter, pause = sleep, fetchImpl = globalThis.fetch }) {
+export function createSnapshotBackfill({ store, open = createSnapshotter, pause = sleep, fetchImpl = globalThis.fetch,
+  createReader = createDomainReader, auditLimit = 400 }) {
   let running = false;
   // Tiến độ lượt lấy ảnh hiện tại, để web hiển thị.
   const progress = { running: false, total: 0, done: 0, ok: 0, failed: 0, current: null, startedAt: null, finishedAt: null, recent: [] };
@@ -200,7 +274,8 @@ export function createSnapshotBackfill({ store, open = createSnapshotter, pause 
         }
       }
       const candidates = await store.creativesNeedingSnapshots(300);
-      if (!candidates.length) return;
+      const toCheck = (await store.snapshotsToCheck?.(auditLimit)) ?? [];
+      if (!candidates.length && !toCheck.length) return;
       Object.assign(progress, { running: true, total: candidates.length, done: 0, ok: 0, failed: 0, current: null,
         startedAt: new Date().toISOString(), finishedAt: null });
       const directory = store.imagesDir();
@@ -210,7 +285,27 @@ export function createSnapshotBackfill({ store, open = createSnapshotter, pause 
       const debugDir = join(directory, '..', 'snapshot-debug');
       await mkdir(debugDir, { recursive: true }).catch(() => {});
       const snapshotter = await open({ note, debugDir });
+      // Đọc chữ trên ảnh để loại ảnh chụp trúng trang lỗi của Google hoặc khung chờ xám (không chữ, không màu).
+      // Không có bộ đọc chữ thì chỉ loại ảnh trắng trơn.
+      let reader = null;
+      const badImage = async (png) => {
+        if (reader === null) reader = await createReader().catch(() => false);
+        const text = reader?.text ? await reader.text(png).catch(() => null) : null;
+        if (text && GOOGLE_ERROR_TEXT.test(text)) return 'google-error-text';
+        return looksEmpty(await snapshotter.inspect?.(png), text) ? 'empty-image' : null;
+      };
       try {
+        // Soát ảnh đã lưu: ảnh trắng, khung chờ xám, trang lỗi → bỏ ảnh, đưa lại vào hàng chụp.
+        for (const { creativeId, image } of toCheck) {
+          const path = join(directory, image.replace(/^images\//, ''));
+          const png = await readFile(path).catch(() => null);
+          const bad = !png || await badImage(png);
+          if (bad) {
+            await rm(path, { force: true });
+            await store.clearCreativeImage(creativeId);
+            await note(`removed ${creativeId}`);
+          } else await store.markSnapshotChecked(creativeId);
+        }
         let attempted = false;
         for (const { creativeId, previewUrl, format } of candidates) {
           if (!/^CR\d+$/.test(creativeId) || !await store.claimSnapshot(creativeId)) continue;
@@ -230,6 +325,8 @@ export function createSnapshotBackfill({ store, open = createSnapshotter, pause 
           }
           const png = await snapshotter.snapshot(previewUrl);
           if (snapshotter.blocked) break;
+          const problem = png && await badImage(png);
+          if (problem) { await note(problem); finishItem(creativeId, false); continue; }
           if (!png) { finishItem(creativeId, false); continue; }
           const filename = creativeId + '.png';
           const temporary = join(directory, filename + '.' + randomUUID() + '.tmp');
@@ -244,6 +341,7 @@ export function createSnapshotBackfill({ store, open = createSnapshotter, pause 
         }
       } finally {
         await snapshotter.close();
+        if (reader) await Promise.resolve(reader.close?.()).catch(() => {});
       }
     } finally {
       running = false;

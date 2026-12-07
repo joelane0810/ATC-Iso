@@ -11,7 +11,10 @@ import { createWebStore } from './web-store.js';
 const DAY = 24 * 60 * 60 * 1000;
 const missingDomain = "coalesce(trim(domain), '') = ''";
 const ocrDue = '(domain_ocr_attempted_at IS NULL OR domain_ocr_attempted_at <= ?)';
-const snapshotDue = '(snapshot_attempted_at IS NULL OR snapshot_attempted_at <= ?)';
+// Chụp lỗi (thường do hết giờ) thì thử lại sau 6 giờ, tối đa 4 lần; sau đó mỗi tuần một lần.
+const snapshotDue = `(snapshot_attempted_at IS NULL
+  OR (snapshot_attempted_at <= ? AND coalesce(snapshot_tries, 0) < 4) OR snapshot_attempted_at <= ?)`;
+const snapshotRetryCutoffs = at => [new Date(+new Date(at) - 6 * 3_600_000).toISOString(), new Date(+new Date(at) - 7 * 86_400_000).toISOString()];
 const snapshotCandidate = `coalesce(trim(image), '') = ''
   AND preview_url GLOB 'https://displayads-formats.googleusercontent.com/*'
   AND substr(preview_url, 1, instr(replace(preview_url, '#', '?') || '?', '?') - 1) LIKE '%/content.js'
@@ -50,6 +53,10 @@ export function createStore(root, options) {
     if (!hasSnapshotColumn()) transaction(() => {
       if (!hasSnapshotColumn()) run('ALTER TABLE creatives ADD COLUMN snapshot_attempted_at TEXT');
     });
+    for (const [column, type] of [['snapshot_tries', 'INTEGER'], ['snapshot_checked_at', 'TEXT']]) {
+      const has = () => all('PRAGMA table_info(creatives)').some(item => item.name === column);
+      if (!has()) transaction(() => { if (!has()) run(`ALTER TABLE creatives ADD COLUMN ${column} ${type}`); });
+    }
     // Kiểm lại bên trong giao dịch: máy chủ và tiến trình quét có thể mở kho cùng lúc.
     const hasSnapshotOcrColumn = () => all('PRAGMA table_info(creatives)').some(column => column.name === 'domain_snapshot_ocr_at');
     if (!hasSnapshotOcrColumn()) transaction(() => {
@@ -396,7 +403,8 @@ export function createStore(root, options) {
     creativesNeedingSnapshots(limit, at = now()) {
       return all(`SELECT id AS creativeId, preview_url AS previewUrl, format FROM creatives
         WHERE ${snapshotCandidate} AND ${snapshotDue}
-        ORDER BY (format = 'video') DESC, last_shown DESC, id LIMIT ?`, ocrCutoff(at), limit).map(row => ({ ...row }));
+        ORDER BY (snapshot_attempted_at IS NOT NULL), (format = 'video') DESC, last_shown DESC, id LIMIT ?`,
+      ...snapshotRetryCutoffs(at), limit).map(row => ({ ...row }));
     },
     // Lượt chụp đầu tiên (trước bản sửa lỗi) đánh dấu nhầm là hỏng — cho chụp lại một lần.
     resetSnapshotAttemptsBefore(iso) {
@@ -405,32 +413,45 @@ export function createStore(root, options) {
     },
     // Hàng chờ lấy ảnh: tổng số và vài mẫu kế tiếp (để web hiển thị).
     snapshotQueue(limit = 20, at = now()) {
-      const cutoff = ocrCutoff(at);
-      const [{ total }] = all(`SELECT count(*) AS total FROM creatives WHERE ${snapshotCandidate} AND ${snapshotDue}`, cutoff);
+      const cutoff = snapshotRetryCutoffs(at);
+      const [{ total }] = all(`SELECT count(*) AS total FROM creatives WHERE ${snapshotCandidate} AND ${snapshotDue}`, ...cutoff);
       const next = all(`SELECT c.id AS creativeId, c.format, c.domain, c.last_shown AS lastShown,
           (SELECT json_extract(wc.observation, '$.advertiserName') FROM watch_creatives wc WHERE wc.creative_id = c.id LIMIT 1) AS advertiserName
         FROM creatives c WHERE ${snapshotCandidate.replaceAll('creatives.id', 'c.id')} AND ${snapshotDue}
-        ORDER BY (c.format = 'video') DESC, c.last_shown DESC, c.id LIMIT ?`, cutoff, limit).map(row => ({ ...row }));
+        ORDER BY (c.snapshot_attempted_at IS NOT NULL), (c.format = 'video') DESC, c.last_shown DESC, c.id LIMIT ?`,
+      ...cutoff, limit).map(row => ({ ...row }));
       return { total, next };
     },
     snapshotImages() {
       return all(`SELECT id AS creativeId, image FROM creatives
         WHERE snapshot_attempted_at IS NOT NULL AND image LIKE 'images/CR%.png'`);
     },
+    // Ảnh chụp đã lưu chưa được soát (trắng, khung chờ xám, trang lỗi của Google).
+    snapshotsToCheck(limit = 400) {
+      return all(`SELECT id AS creativeId, image FROM creatives
+        WHERE image LIKE 'images/CR%.png' AND snapshot_attempted_at IS NOT NULL AND snapshot_checked_at IS NULL
+        ORDER BY last_shown DESC LIMIT ?`, limit).map(row => ({ ...row }));
+    },
+    markSnapshotChecked(creativeId, at = now()) {
+      run('UPDATE creatives SET snapshot_checked_at = ? WHERE id = ?', new Date(at).toISOString(), creativeId);
+    },
     clearCreativeImage(creativeId) {
       transaction(() => {
-        run('UPDATE creatives SET image = NULL, snapshot_attempted_at = NULL WHERE id = ?', creativeId);
+        run(`UPDATE creatives SET image = NULL, snapshot_attempted_at = NULL, snapshot_tries = 0,
+          snapshot_checked_at = NULL WHERE id = ?`, creativeId);
         run(`UPDATE watch_creatives SET observation = json_remove(observation, '$.image') WHERE creative_id = ?`, creativeId);
       });
     },
     claimSnapshot(creativeId, at = now()) {
-      return Boolean(transaction(() => run(`UPDATE creatives SET snapshot_attempted_at = ?
+      return Boolean(transaction(() => run(`UPDATE creatives SET snapshot_attempted_at = ?,
+        snapshot_tries = coalesce(snapshot_tries, 0) + 1
         WHERE id = ? AND ${snapshotCandidate} AND ${snapshotDue}`,
-      new Date(at).toISOString(), creativeId, ocrCutoff(at)).changes));
+      new Date(at).toISOString(), creativeId, ...snapshotRetryCutoffs(at)).changes));
     },
     setCreativeImage(creativeId, filename) {
-      transaction(() => run("UPDATE creatives SET image = ? WHERE id = ? AND coalesce(trim(image), '') = ''",
-        filename, creativeId));
+      transaction(() => run(`UPDATE creatives SET image = ?, snapshot_checked_at = CASE WHEN ? LIKE '%.png'
+        THEN strftime('%Y-%m-%dT%H:%M:%fZ') END WHERE id = ? AND coalesce(trim(image), '') = ''`,
+        filename, filename, creativeId));
     },
     setAdImage(wid, cr, relPath) {
       transaction(() => run(`UPDATE creatives SET image = ? WHERE id = ? AND EXISTS (

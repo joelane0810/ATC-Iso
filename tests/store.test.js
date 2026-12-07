@@ -739,7 +739,7 @@ test('listAdsForProfile exposes OCR domain source', async () => {
   assert.equal(ad.domainSource, 'ocr');
 });
 
-test('snapshot candidates prioritize recent ads and are retried after seven days', t => {
+test('snapshot candidates put untried and recent ads first; failures retry after 6 hours up to 4 times, then weekly', t => {
   const { store } = setup(t);
   const profile = store.addProfile('Dai');
   const watch = store.addWatch(profile.id, 'nike.com');
@@ -756,8 +756,29 @@ test('snapshot candidates prioritize recent ads and are retried after seven days
   assert.deepEqual(ids(second), ['CR2', 'CR1']);
   assert.equal(store.claimSnapshot('CR2', second), true);
   assert.equal(store.claimSnapshot('CR2', second), false);
-  assert.deepEqual(ids(new Date(+second + 7 * 86_400_000 - 1)), ['CR1']);
-  assert.deepEqual(ids(new Date(+second + 7 * 86_400_000)), ['CR2', 'CR1']);
+  const hours = h => new Date(+second + h * 3_600_000);
+  assert.deepEqual(ids(new Date(+hours(6) - 1)), ['CR1']);
+  assert.deepEqual(ids(hours(6)), ['CR1', 'CR2'], 'chưa thử đứng trước, chụp lỗi thử lại sau 6 giờ');
+  for (const h of [6, 12, 18]) assert.equal(store.claimSnapshot('CR2', hours(h)), true);
+  assert.deepEqual(ids(hours(48)), ['CR1'], 'đã thử 4 lần: thôi thử dày');
+  assert.deepEqual(ids(new Date(+hours(18) + 7 * 86_400_000)), ['CR1', 'CR2'], 'sau đó mỗi tuần một lần');
+});
+
+test('saved snapshots are listed once for checking and a bad one goes back to the queue', t => {
+  const { store } = setup(t);
+  const profile = store.addProfile('Dai');
+  const watch = store.addWatch(profile.id, 'nike.com');
+  const previewUrl = 'https://displayads-formats.googleusercontent.com/ads/content.js?a=1';
+  store.mergeAds(watch, [{ previewUrl, format: 'text', lastShown: second.toISOString(), creativeId: 'CR1' },
+    { previewUrl, format: 'text', lastShown: second.toISOString(), creativeId: 'CR2' }], second);
+  for (const id of ['CR1', 'CR2']) store.claimSnapshot(id, second);
+  store.setAdImage(watch.id, 'CR1', 'images/CR1.png');
+  store.setAdImage(watch.id, 'CR2', 'images/CR2.png');
+  assert.deepEqual(store.snapshotsToCheck().map(item => item.creativeId).sort(), ['CR1', 'CR2']);
+  store.markSnapshotChecked('CR1', second);
+  store.clearCreativeImage('CR2');
+  assert.deepEqual(store.snapshotsToCheck(), []);
+  assert.deepEqual(store.creativesNeedingSnapshots(300, second).map(item => item.creativeId), ['CR2']);
 });
 
 test('background region candidates are running and have no countries', t => {

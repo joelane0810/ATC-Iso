@@ -20,7 +20,7 @@ test('snapshotter captures rendered content and skips errors, empty results and 
       await routeHandler({ request: () => ({ url: () => address }), fulfill: ({ body }) => { html = body; }, continue() {}, abort() {} });
     },
     waitForFunction(fn, arg, options) {
-      assert.equal(options.timeout, 12_000);
+      assert.equal(options.timeout, 20_000);
       const result = this.evaluate(fn, arg);
       if (!result) throw new Error('Timeout');
       return { jsonValue: () => result };
@@ -108,4 +108,43 @@ test('video previews give their YouTube cover image without a screenshot', async
     'https://i.ytimg.com/vi/s9-64Ptz6ZM/hqdefault.jpg');
   assert.equal(extractVideoThumbnail('https://i9.ytimg.com/vi/l5JCMA68OKQ/mqdefault.jpg'), 'https://i.ytimg.com/vi/l5JCMA68OKQ/hqdefault.jpg');
   assert.equal(extractVideoThumbnail('no video here'), null);
+});
+
+test('blank, skeleton and Google error captures are recognised; saved bad snapshots are removed and requeued', async t => {
+  const { looksEmpty, GOOGLE_ERROR_TEXT } = await import('../src/preview-snapshot.js');
+  assert.equal(looksEmpty({ white: 0.998, colorful: 0, distinct: 2 }), true, 'trắng trơn');
+  assert.equal(looksEmpty({ white: 0.7, colorful: 0.001, distinct: 9 }), false, 'không có chữ để đối chiếu thì không kết luận');
+  assert.equal(looksEmpty({ white: 0.7, colorful: 0.001, distinct: 9 }, '  '), true, 'khung chờ xám: không màu, không chữ');
+  assert.equal(looksEmpty({ white: 0.9, colorful: 0.001, distinct: 14 }, 'Hasult Vanity Desk 48.8 Inch Large'), false, 'quảng cáo chữ xám vẫn giữ');
+  assert.equal(looksEmpty({ white: 0.6, colorful: 0.05, distinct: 300 }, ''), false, 'ảnh có màu không chữ vẫn giữ');
+  assert.equal(looksEmpty(null), false, 'không đo được thì không kết luận');
+  assert.match('Google\n500. That’s an error.\nThere was an error. Please try again later.', GOOGLE_ERROR_TEXT);
+  assert.doesNotMatch('Shop 500 styles. Free shipping', GOOGLE_ERROR_TEXT);
+
+  const root = await mkdtemp(join(tmpdir(), 'atc-snapshot-audit-'));
+  const store = createStore(root);
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  const { id } = store.addProfile('Dai');
+  const watch = store.addWatch(id, 'example.com');
+  const at = '2026-12-07T05:00:00Z';
+  const ad = { previewUrl: url, advertiserId: 'AR1', domain: 'example.com', format: 'text', firstShown: at, lastShown: at };
+  store.mergeAds(watch, [{ ...ad, creativeId: 'CR7' }, { ...ad, creativeId: 'CR8' }], at);
+  const { writeFile, mkdir, access } = await import('node:fs/promises');
+  await mkdir(store.imagesDir(), { recursive: true });
+  for (const cr of ['CR7', 'CR8']) {
+    store.claimSnapshot(cr, at);
+    await writeFile(join(store.imagesDir(), cr + '.png'), Buffer.concat([Buffer.from(cr), Buffer.alloc(3000, 1)]));
+    store.setAdImage(watch.id, cr, `images/${cr}.png`);
+  }
+  const run = createSnapshotBackfill({
+    store, pause: () => {},
+    open: () => ({ snapshot: () => null, inspect: async () => null, close() {} }),
+    createReader: async () => ({ text: async buf => String(buf).startsWith('CR7') ? '500. That’s an error.' : 'Great shoes', close() {} }),
+  });
+  await run();
+  await assert.rejects(access(join(store.imagesDir(), 'CR7.png')));
+  await access(join(store.imagesDir(), 'CR8.png'));
+  assert.equal(store.getAds(watch.id).ads.CR7.image, null);
+  assert.equal(store.getAds(watch.id).ads.CR8.image, 'images/CR8.png');
+  assert.deepEqual(store.snapshotsToCheck(), []);
 });
